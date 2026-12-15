@@ -7,6 +7,7 @@ package io.debezium.connector.jdbc.hibernate.dialect.snowflake;
 
 import static org.hibernate.type.SqlTypes.BLOB;
 import static org.hibernate.type.SqlTypes.CLOB;
+import static org.hibernate.type.SqlTypes.NCLOB;
 import static org.hibernate.type.SqlTypes.TIMESTAMP_WITH_TIMEZONE;
 
 import java.util.List;
@@ -254,6 +255,8 @@ public class SnowflakeDialect extends Dialect {
             case TIMESTAMP_WITH_TIMEZONE:
                 return "TIMESTAMP_TZ";
             case CLOB:
+            case NCLOB:
+                // Snowflake has no NCLOB type; VARCHAR is always Unicode
                 return "VARCHAR(16777216)";
             case BLOB:
                 return "BINARY";
