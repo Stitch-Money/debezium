@@ -19,7 +19,7 @@
         <version.snowflake>3.28.0</version.snowflake>
         <!-- Other artifact versions -->
         <version.hibernate>7.1.0.Final</version.hibernate>
-        <version.c3p0>0.9.5.5</version.c3p0>
+        <version.c3p0>0.14.2</version.c3p0>
         <version.assertjdb>3.0.0</version.assertjdb>
         <!--
         By default only run the integration tests for MySQL, PostgreSQL, and SQL Server.
