@@ -24,7 +24,7 @@ import org.hibernate.sql.ast.spi.StandardSqlAstTranslatorFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import net.snowflake.client.jdbc.SnowflakeDriver;
+import net.snowflake.client.api.driver.SnowflakeDriver;
 
 /** Snowflake SQL Dialect. */
 public class SnowflakeDialect extends Dialect {
@@ -70,7 +70,7 @@ public class SnowflakeDialect extends Dialect {
             boolean allowUnrecommendedJdbcDriver = Boolean.parseBoolean(
                     (String) configurationValues.getOrDefault(
                             ALLOW_UNRECOMMENDED_JDBC_DRIVER_VERSION, "false"));
-            Version driverVersion = Version.from(SnowflakeDriver.implementVersion);
+            Version driverVersion = Version.from(SnowflakeDriver.getImplementationVersion());
             log.debug("JDBC Driver version {}", driverVersion);
             if (MINIMAL_DRIVER_VERSION.compareTo(driverVersion) > 0) {
                 String errorMessage = String.format(
