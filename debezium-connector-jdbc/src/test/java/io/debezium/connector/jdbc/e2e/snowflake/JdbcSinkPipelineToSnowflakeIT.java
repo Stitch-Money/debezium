@@ -69,12 +69,14 @@ public class JdbcSinkPipelineToSnowflakeIT extends AbstractJdbcSinkPipelineIT {
 
     @Override
     protected String getFloat32Type() {
-        return "FLOAT";
+        // the Snowflake JDBC driver reports all floating-point columns as DOUBLE
+        return "DOUBLE";
     }
 
     @Override
     protected String getFloat64Type() {
-        return "FLOAT";
+        // the Snowflake JDBC driver reports all floating-point columns as DOUBLE
+        return "DOUBLE";
     }
 
     @Override

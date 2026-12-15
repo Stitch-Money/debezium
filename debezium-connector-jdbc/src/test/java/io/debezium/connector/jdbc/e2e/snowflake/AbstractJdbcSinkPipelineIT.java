@@ -830,9 +830,11 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
                 (record) -> {
                     // Precision assertion is skipped, varies by the source.
                     if (sink.getType().is(SinkType.SNOWFLAKE)) {
-                        // snowflake creates them as double precision but stores them as float (an internal synonym)
-                        assertColumn(sink, record, "id", "DOUBLE");
-                        assertColumn(sink, record, "data", "DOUBLE");
+                        // PostgreSQL emits a variable scale decimal, which is created as double precision.
+                        // MySQL treats DECIMAL as DECIMAL(10,0), which is created as NUMBER.
+                        final String expectedType = source.getType().is(SourceType.MYSQL) ? "NUMBER" : "DOUBLE";
+                        assertColumn(sink, record, "id", expectedType);
+                        assertColumn(sink, record, "data", expectedType);
                     }
                     else if (source.getType().is(SourceType.POSTGRES)) {
                         assertColumn(sink, record, "id", getVariableScaleDecimalType());
@@ -3007,7 +3009,7 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
 
     @TestTemplate
     @ForSource(value = SourceType.POSTGRES, reason = "The HALFVEC data type only applies to PostgreSQL")
-    @SkipWhenSink(value = { SinkType.POSTGRES, SinkType.MYSQL }, reason = "This mapping is not designed to fail for these sinks")
+    @SkipWhenSink(value = { SinkType.POSTGRES, SinkType.MYSQL, SinkType.SNOWFLAKE }, reason = "This mapping is not designed to fail for these sinks")
     @WithPostgresExtension("vector")
     public void testHalfVectorDataTypeFails(Source source, Sink sink) throws Exception {
         // This mapping fails unless the user supplies the VectorToJsonConverter transform
@@ -3027,7 +3029,7 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
 
     @TestTemplate
     @ForSource(value = { SourceType.POSTGRES, SourceType.MYSQL }, reason = "The VECTOR data type only applies to PostgreSQL and MySQL")
-    @SkipWhenSink(value = { SinkType.POSTGRES, SinkType.MYSQL }, reason = "This mapping is not designed to fail for these sinks")
+    @SkipWhenSink(value = { SinkType.POSTGRES, SinkType.MYSQL, SinkType.SNOWFLAKE }, reason = "This mapping is not designed to fail for these sinks")
     @WithPostgresExtension("vector")
     public void testVectorDataTypeFails(Source source, Sink sink) throws Exception {
         // This mapping fails unless the user supplies the VectorToJsonConverter transform
@@ -3071,6 +3073,10 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
                         // be created as HALFVEC column types.
                         assertColumn(sink, record, "data", "HALFVEC");
                     }
+                    else if (sink.getType().is(SinkType.SNOWFLAKE)) {
+                        // Snowflake stores vectors in a semi-structured ARRAY column
+                        assertColumn(sink, record, "data", "ARRAY");
+                    }
                     else {
                         assertColumn(sink, record, "data", "VECTOR");
                     }
@@ -3082,6 +3088,10 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
                         return FloatVector.fromLogical(field, data).stream()
                                 .map(String::valueOf)
                                 .collect(Collectors.joining(",", "[", "]"));
+                    }
+                    if (sink.getType().is(SinkType.SNOWFLAKE)) {
+                        // Snowflake returns ARRAY values as pretty-printed JSON
+                        return rs.getString(index).replaceAll("\\s+", "");
                     }
                     return rs.getString(index);
                 });
@@ -3300,6 +3310,10 @@ public abstract class AbstractJdbcSinkPipelineIT extends AbstractJdbcSinkIT {
     }
 
     protected String charValue(Source source, Sink sink, int size, boolean key, String value) {
+        if (SinkType.SNOWFLAKE.equals(sink.getType()) && SourceType.MYSQL.equals(source.getType())) {
+            // Snowflake CHAR is a synonym for VARCHAR and does not pad values; MySQL emits unpadded values.
+            return value;
+        }
         if (SinkType.MYSQL.equals(sink.getType())) {
             if (SourceType.MYSQL.equals(source.getType())) {
                 return value;
