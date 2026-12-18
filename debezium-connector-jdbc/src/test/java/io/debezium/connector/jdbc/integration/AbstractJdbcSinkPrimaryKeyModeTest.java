@@ -21,7 +21,7 @@ import org.assertj.db.type.ValueType;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ArgumentsSource;
 
-import io.debezium.bindings.kafka.KafkaDebeziumSinkRecord;
+import io.debezium.connector.jdbc.JdbcKafkaSinkRecord;
 import io.debezium.connector.jdbc.JdbcSinkConnectorConfig;
 import io.debezium.connector.jdbc.JdbcSinkConnectorConfig.SchemaEvolutionMode;
 import io.debezium.connector.jdbc.junit.TestHelper;
@@ -29,6 +29,7 @@ import io.debezium.connector.jdbc.junit.jupiter.Sink;
 import io.debezium.connector.jdbc.junit.jupiter.SinkRecordFactoryArgumentsProvider;
 import io.debezium.connector.jdbc.util.SinkRecordFactory;
 import io.debezium.doc.FixFor;
+import io.debezium.sink.SinkConnectorConfig.BufferMode;
 import io.debezium.sink.SinkConnectorConfig.PrimaryKeyMode;
 
 /**
@@ -54,7 +55,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordNoKey(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordNoKey(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -81,7 +83,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordNoKey(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordNoKey(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -111,7 +114,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecord(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecord(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -141,7 +145,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecord(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecord(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -165,6 +170,47 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
 
     @ParameterizedTest
     @ArgumentsSource(SinkRecordFactoryArgumentsProvider.class)
+    @FixFor("debezium/dbz#2917")
+    public void testRecordWithPrimitiveKeyWithPrimaryKeyModeRecordKey(SinkRecordFactory factory) {
+        final Map<String, String> properties = getDefaultSinkConfig();
+        properties.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.BASIC.getValue());
+        properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_MODE, PrimaryKeyMode.RECORD_KEY.getValue());
+        properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_FIELDS, "key_id");
+        properties.put(JdbcSinkConnectorConfig.DELETE_ENABLED, "true");
+        startSinkConnector(properties);
+        assertSinkConnectorIsRunning();
+
+        final String tableName = randomTableName();
+        final String topicName = topicName("server1", "schema", tableName);
+
+        final JdbcSinkConnectorConfig config = getConfig(properties);
+        final SinkRecord record = factory.createRecord(topicName, config).getOriginalKafkaRecord();
+
+        // Same value, but a plain string as record key
+        final JdbcKafkaSinkRecord createRecord = new JdbcKafkaSinkRecord(new SinkRecord(record.topic(), record.kafkaPartition(),
+                Schema.STRING_SCHEMA, "4711_0001_X", record.valueSchema(), record.value(), record.kafkaOffset()), config);
+        consume(createRecord);
+
+        final String destinationTableName = destinationTableName(createRecord);
+
+        final TableAssert tableAssert = TestHelper.assertTable(assertDbConnection(), destinationTableName);
+        tableAssert.exists().hasNumberOfRows(1).hasNumberOfColumns(4);
+
+        getSink().assertColumnType(tableAssert, "key_id", ValueType.TEXT, "4711_0001_X");
+        getSink().assertColumnType(tableAssert, "id", ValueType.NUMBER, (byte) 1);
+        getSink().assertColumnType(tableAssert, "name", ValueType.TEXT, "John Doe");
+
+        assertHasPrimaryKeyColumns(destinationTableName, "key_id");
+
+        // A tombstone with the same string key deletes the row
+        consume(new JdbcKafkaSinkRecord(new SinkRecord(record.topic(), record.kafkaPartition(),
+                Schema.STRING_SCHEMA, "4711_0001_X", null, null, record.kafkaOffset() + 1), config));
+
+        TestHelper.assertTable(assertDbConnection(), destinationTableName).exists().hasNumberOfRows(0);
+    }
+
+    @ParameterizedTest
+    @ArgumentsSource(SinkRecordFactoryArgumentsProvider.class)
     public void testRecordWithPrimaryKeyColumnsWithPrimaryKeyModeRecordKey(SinkRecordFactory factory) {
         final Map<String, String> properties = getDefaultSinkConfig();
         properties.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.BASIC.getValue());
@@ -175,7 +221,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -202,7 +249,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        KafkaDebeziumSinkRecord createRecord = factory.createRecord(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecord(topicName, config);
         createRecord.getOriginalKafkaRecord().headers().addInt("id", 1);
         consume(createRecord);
 
@@ -237,13 +285,49 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        KafkaDebeziumSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        JdbcKafkaSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName, config);
         SinkRecord kafkaSinkRecord = new SinkRecord(createRecord.topicName(), createRecord.partition(), null, null, createRecord.valueSchema(), createRecord.value(),
                 createRecord.offset());
         kafkaSinkRecord.headers().addInt("id1", 1);
         kafkaSinkRecord.headers().addInt("id2", 10);
-        KafkaDebeziumSinkRecord kafkaSinkRecordWithHeader = new KafkaDebeziumSinkRecord(kafkaSinkRecord,
-                new JdbcSinkConnectorConfig(properties).cloudEventsSchemaNamePattern());
+        JdbcKafkaSinkRecord kafkaSinkRecordWithHeader = new JdbcKafkaSinkRecord(kafkaSinkRecord, config);
+        consume(kafkaSinkRecordWithHeader);
+
+        final String destinationTableName = destinationTableName(kafkaSinkRecordWithHeader);
+
+        final TableAssert tableAssert = TestHelper.assertTable(assertDbConnection(), destinationTableName);
+        tableAssert.exists().hasNumberOfColumns(3);
+
+        getSink().assertColumnType(tableAssert, "id1", ValueType.NUMBER, (byte) 1);
+        getSink().assertColumnType(tableAssert, "id2", ValueType.NUMBER, 10);
+        getSink().assertColumnType(tableAssert, "name", ValueType.TEXT, "John Doe");
+
+        assertHasPrimaryKeyColumns(destinationTableName, "id1", "id2");
+    }
+
+    @ParameterizedTest
+    @ArgumentsSource(SinkRecordFactoryArgumentsProvider.class)
+    @FixFor("debezium/dbz#2795")
+    public void testRecordWithPrimaryKeyColumnsWithPrimaryKeyModeRecordHeaderWithFieldsSpecified(SinkRecordFactory factory) {
+        final Map<String, String> properties = getDefaultSinkConfig();
+        properties.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.BASIC.getValue());
+        properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_MODE, PrimaryKeyMode.RECORD_HEADER.getValue());
+        properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_FIELDS, "id1,id2");
+        startSinkConnector(properties);
+        assertSinkConnectorIsRunning();
+
+        final String tableName = randomTableName();
+        final String topicName = topicName("server1", "schema", tableName);
+
+        final JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName, config);
+        final SinkRecord kafkaSinkRecord = new SinkRecord(createRecord.topicName(), createRecord.partition(), null, null, createRecord.valueSchema(),
+                createRecord.value(), createRecord.offset());
+        kafkaSinkRecord.headers().addInt("id1", 1);
+        kafkaSinkRecord.headers().addInt("id2", 10);
+        kafkaSinkRecord.headers().addString("origin", "test");
+        final JdbcKafkaSinkRecord kafkaSinkRecordWithHeader = new JdbcKafkaSinkRecord(kafkaSinkRecord, config);
         consume(kafkaSinkRecordWithHeader);
 
         final String destinationTableName = destinationTableName(kafkaSinkRecordWithHeader);
@@ -271,7 +355,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordNoKey(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordNoKey(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -297,7 +382,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
 
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordNoKey(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordNoKey(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -325,7 +411,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecord(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecord(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -353,7 +440,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -370,10 +458,10 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
 
     @ParameterizedTest
     @ArgumentsSource(SinkRecordFactoryArgumentsProvider.class)
-    public void testRecordWithPrimaryKeyColumnWithPrimaryKeyModeRecordValueAndReductionBuffer(SinkRecordFactory factory) {
+    public void testRecordWithPrimaryKeyColumnWithPrimaryKeyModeRecordValueAndDeduplicationBuffer(SinkRecordFactory factory) {
         final Map<String, String> properties = getDefaultSinkConfig();
         properties.put(JdbcSinkConnectorConfig.SCHEMA_EVOLUTION, SchemaEvolutionMode.BASIC.getValue());
-        properties.put(JdbcSinkConnectorConfig.USE_REDUCTION_BUFFER, "true");
+        properties.put(JdbcSinkConnectorConfig.BUFFER_MODE, BufferMode.DEDUPLICATION.getValue());
         properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_MODE, PrimaryKeyMode.RECORD_VALUE.getValue());
         properties.put(JdbcSinkConnectorConfig.PRIMARY_KEY_FIELDS, "id1_value,id2_value");
         startSinkConnector(properties);
@@ -382,23 +470,24 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord1 = factory.createRecordWithSchemaValue(
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord1 = factory.createRecordWithSchemaValue(
                 topicName,
                 (byte) 1,
                 List.of("id1_value", "id2_value", "name"),
                 List.of(SchemaBuilder.type(Schema.INT8_SCHEMA.type()).optional().build(),
                         SchemaBuilder.type(Schema.INT8_SCHEMA.type()).optional().build(),
                         SchemaBuilder.type(Schema.STRING_SCHEMA.type()).optional().build()),
-                Arrays.asList((byte) 11, (byte) 22, "John Doe 1"));
+                Arrays.asList((byte) 11, (byte) 22, "John Doe 1"), config);
 
-        final KafkaDebeziumSinkRecord createRecord2 = factory.createRecordWithSchemaValue(
+        final JdbcKafkaSinkRecord createRecord2 = factory.createRecordWithSchemaValue(
                 topicName,
                 (byte) 1,
                 List.of("id1_value", "id2_value", "name"),
                 List.of(SchemaBuilder.type(Schema.INT8_SCHEMA.type()).optional().build(),
                         SchemaBuilder.type(Schema.INT8_SCHEMA.type()).optional().build(),
                         SchemaBuilder.type(Schema.STRING_SCHEMA.type()).optional().build()),
-                Arrays.asList((byte) 11, (byte) 22, "John Doe 2"));
+                Arrays.asList((byte) 11, (byte) 22, "John Doe 2"), config);
 
         consume(List.of(createRecord1, createRecord2));
 
@@ -425,7 +514,8 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord createRecord = factory.createRecordMultipleKeyColumns(topicName, config);
         consume(createRecord);
 
         final String destinationTableName = destinationTableName(createRecord);
@@ -454,11 +544,12 @@ public abstract class AbstractJdbcSinkPrimaryKeyModeTest extends AbstractJdbcSin
         final String tableName = randomTableName();
         final String topicName = topicName("server1", "schema", tableName);
 
-        final KafkaDebeziumSinkRecord record = factory.deleteRecord(topicName);
+        JdbcSinkConnectorConfig config = getConfig(properties);
+        final JdbcKafkaSinkRecord record = factory.deleteRecord(topicName, config);
         consume(record);
 
         // Just to trigger failure because prior consume throw exception
-        consume(factory.createRecord(topicName));
+        consume(factory.createRecord(topicName, config));
     }
 
     protected void assertHasPrimaryKeyColumns(String tableName, String... columnNames) {

@@ -70,7 +70,7 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
 
     private static final Logger LOGGER = LoggerFactory.getLogger(PostgresReadOnlyIncrementalSnapshotChangeEventSource.class);
 
-    private static final String FORCE_NEW_TRANSACTION = "SELECT * FROM pg_current_xact_id();";
+    private static final String FORCE_NEW_TRANSACTION = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN NULL::xid8 ELSE pg_current_xact_id() END) AS txid;";
     private static final String CURRENT_SNAPSHOT = "SELECT * FROM pg_current_snapshot();";
 
     private final PostgresConnection jdbcConnection;
@@ -88,6 +88,13 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
         super(config, jdbcConnection, dispatcher, databaseSchema, clock, progressListener, dataChangeEventListener, notificationService);
         this.jdbcConnection = (PostgresConnection) jdbcConnection;
         this.schema = (PostgresSchema) databaseSchema;
+    }
+
+    @Override
+    protected boolean requiresRollbackAfterChunkFailure() {
+        // PostgreSQL aborts the whole transaction on a failed statement, so every later query on the
+        // connection fails until it is rolled back.
+        return true;
     }
 
     @Override
@@ -172,11 +179,17 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
 
         Long eventTxId = offsetContext.getSourceInfo().getInt64(SourceInfo.TXID_KEY);
 
+        // A non-transactional logical decoding message carries no transaction id.
+        if (eventTxId == null) {
+            LOGGER.trace("Event txId is null, cannot close window");
+            return;
+        }
+
         LOGGER.debug("Event txId {}, snapshot is running {}, reachedHighWatermark {}",
                 eventTxId, getContext().snapshotRunning(), getContext().isTransactionVisible(eventTxId));
 
         LOGGER.trace("Incremental snapshot context {}", getContext());
-        if (getContext().snapshotRunning() && maxInProgressTransactionCommitted(eventTxId)) {
+        if (getContext().snapshotRunning() && getContext().isPastHighWatermark(eventTxId)) {
             getContext().closeWindow();
             sendWindowEvents(partition, offsetContext);
             readChunk(partition, offsetContext);
@@ -221,20 +234,17 @@ public class PostgresReadOnlyIncrementalSnapshotChangeEventSource<P extends Post
         }
     }
 
-    private boolean maxInProgressTransactionCommitted(Long eventTxId) {
-
-        if (getContext().getHighWatermark() == null) {
-            return false;
-        }
-
-        return getContext().getHighWatermark().getXMax().equals(eventTxId);
-    }
-
     private void forceNewTransactionId() {
         try {
             jdbcConnection.query(FORCE_NEW_TRANSACTION, rs -> {
                 if (rs.next()) {
-                    LOGGER.trace("Created new transaction ID {}", rs.getString(1));
+                    String txId = rs.getString(1);
+                    if (txId != null) {
+                        LOGGER.trace("Created new transaction ID {}", txId);
+                    }
+                    else {
+                        LOGGER.trace("Skipping transaction ID assignment on hot standby");
+                    }
                 }
             });
         }

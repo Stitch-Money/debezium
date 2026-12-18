@@ -9,26 +9,21 @@
 
 toc::[]
 
-ifdef::community[]
-[NOTE]
-====
-This project is currently in an incubating state.
-The exact semantics, configuration options, and so forth are subject to change, based on the feedback that we receive.
-====
-endif::community[]
-
 {prodname} Management Platform aims to simplify the deployment of {prodname} to various environments in a highly opinionated manner.
 To achieve this goal, the platform uses a data-centric view of {prodname} components.
 
 Implementing the platform represents a natural evolution from {prodname} Server. Past releases provided the {prodname} operator to simplify operation in Kubernetes environments. With the introduction of the platform, {prodname} now provides a high-level abstraction to deploy your data pipelines in different environments while leveraging {prodname} Server.
 
 == Basic concepts
-In {prodname} Management Platform there are four main concepts:
 
-Source:: Defines the source of your data.
-Destination:: Defines the destination of your data.
-Transform:: Defines how a single data event is transformed as it flows through the pipeline.
-Pipeline:: Defines how data flows from a source to a destination while being transformed along the way.
+You can use the {prodname} Management Platform to configure and manage the following components in your environment:
+
+Source:: Specifies the database from which you want {prodname} to read data.
+Destination:: Specifies the sink destination where you want {prodname} to send data.
+Connection:: Specifies the connection details that {prodname} needs to communicate with a data source or destination.
+Transform:: Specifies how {prodname} transforms a data event as it flows through the pipeline.
+Pipeline:: Specifies how data flows from a source to a destination while being transformed along the way.
+Each pipeline consists of a source, one or more transforms, and a destination.
 
 After you define a pipeline, it is deployed based on how you configure the platform.
 
@@ -53,76 +48,168 @@ Watcher:: The component that is responsible for the actual communication with th
 
 image::debezium-platform-architecture.svg[{prodname} Platform Architecture]
 
+For information about authentication and authorization, see xref:debezium-platform-iam[Identity and access management].
+
 == Installation
 
-[NOTE]
-====
-Currently, the only supported environment is Kubernetes.
-====
+include::{partialsdir}/modules/platform/proc-installing-debezium-platform.adoc[]
 
-.Prerequisites
-
-* Helm
-* Kubernetes cluster with an ingress controller
-
-Installation is provided through a https://helm.sh/[Helm] chart.
-
-.Procedure
-
-1. Enter the following command to add the {prodname} charts repository:
-+
-[source,bash]
-----
-helm repo add debezium https://charts.debezium.io
-----
-
-2.  Enter one of the following commands to install the version of the platform that you want:
-+
-[source, bash]
-----
-helm install debezium-platform debezium/debezium-platform --version 3.1.0-beta1 --set database.enabled=true --set domain.url=platform.debezium.io
-----
-+
-Or, to use an OCI artifact to install the platform, enter the following command:
-+
-[source, bash]
-----
-helm install debezium-platform --set database.enabled=true --set domain.url=platform.debezium.io --version 3.1.0-beta1 oci://quay.io/debezium-charts/debezium-platform
-----
-+
-The `domain.url` is the only required property; it is used as `host` in the `Ingress` definition.
-+
-[NOTE]
-====
-In the preceding examples, the `database.enabled` property is used.
-This property helps to simplify deployment in testing environments by automatically deploying the PostgreSQL database that is required by the conductor service. 
-When deploying in a production environment, do not enable automatic deployment of the PostgreSQL database.
-Instead, specify an existing database instance, by setting the `database.name`, `database.host`, and other properties required to connect to the database. 
-See the following table for more information.
-====
-
-The following tables lists all the chart's properties:
+The following table lists all the chart's properties:
 
 [cols="1,3,1", options="header"]
 |===
 |Name |Description |Default
 
-|domain.url
-|Domain used as the ingress host
+3+h|Domain
+
+|domain.name
+|Domain used as the ingress host.
 |""
+
+|domain.url
+|Domain used as the ingress host (DEPRECATED). Use `domain.name` instead.
+|""
+
+3+h|Stage
 
 |stage.image
 |Image that Helm uses to deploy the stage (UI) pod.
 |quay.io/debezium/platform-stage:<release_tag>
 
+|stage.imagePullPolicy
+|Image pull policy for the stage container. If empty, defaults to `IfNotPresent`.
+|IfNotPresent
+
+|stage.oidc.issuer
+|OIDC issuer URL used by the stage UI.
+Leave empty to keep the UI unauthenticated.
+|""
+
+|stage.oidc.clientId
+|Public PKCE client that the stage UI uses for the authorization code flow.
+Required when `stage.oidc.issuer` is set.
+|""
+
+3+h|Conductor
+
 |conductor.image
-|Image that Helm uses to deploy  the conductor pod.
+|Image that Helm uses to deploy the conductor pod.
 |quay.io/debezium/platform-conductor:<release_tag>
 
+|conductor.imagePullPolicy
+|Image pull policy for the conductor container. If empty, defaults to `IfNotPresent`.
+|IfNotPresent
+
 |conductor.offset.existingConfigMap
-|Name of the ConfigMap that stores conductor offsets. 
-If no value is specified, Helm creates a ConfigMap automatically. 
+|Name of the ConfigMap that stores conductor offsets.
+If no value is specified, Helm creates a ConfigMap automatically.
 |""
+
+|conductor.descriptors.official.enabled
+|Enables official {prodname} descriptors, which are downloaded via ORAS at startup.
+|true
+
+|conductor.descriptors.official.registry
+|OCI registry hosting the descriptor artifact.
+|quay.io
+
+|conductor.descriptors.official.image
+|Image name for the descriptor OCI artifact.
+|debezium/debezium-descriptors
+
+|conductor.descriptors.official.tag
+|Image tag for the descriptor OCI artifact.
+|nightly
+
+|conductor.descriptors.official.mountPath
+|Path where descriptors are downloaded inside the container.
+|/opt/descriptors
+
+|conductor.extraVolumes
+|Extra volumes to add to the conductor deployment.
+|[]
+
+|conductor.extraVolumeMounts
+|Extra volume mounts to add to the conductor container.
+|[]
+
+|conductor.oidc.enabled
+|Deprecated.
+Use `conductor.security.enabled` instead.
+If you set both properties to different values, Helm rendering fails.
+|null
+
+|conductor.oidc.authServerUrl
+|OIDC issuer URL, for example, `https://auth.example.com/realms/dmp`.
+Required when `conductor.security.enabled` is `true`.
+|""
+
+|conductor.oidc.clientId
+|OIDC client whose roles the conductor reads from the `resource_access.<clientId>` claim.
+Realm roles are considered regardless of this value.
+|conductor
+
+|conductor.oidc.audience
+|Expected `aud` claim in access tokens.
+Required when `conductor.security.enabled` is `true`.
+Every client that calls the conductor must request this audience.
+|""
+
+|conductor.oidc.roleClaimPath
+|Claim path for roles when the identity provider does not use Keycloak's `realm_access.roles` or `resource_access.<clientId>.roles` structure, for example, `resource_access/conductor/roles`.
+|""
+
+|conductor.security.enabled
+|Enables authentication, authorization, and the internal service credential.
+When `false` or unset, all API endpoints are unauthenticated and unrestricted.
+|null
+
+|conductor.security.bootstrapAdminRole
+|Role that the conductor always grants every permission.
+Evaluated before configured role mappings.
+Use it as a recovery path when the role mapping is misconfigured.
+|""
+
+|conductor.security.roleMappings
+|List of `role` and `permissions` pairs that map identity-provider roles to platform permissions.
+If empty, the shipped `dmp-admin`, `dmp-editor`, `dmp-operator`, and `dmp-viewer` bundles apply.
+If you specify a value, it replaces the shipped bundles.
+|[]
+
+|conductor.security.internalCredential.existingSecret
+|Name of a Secret that contains the `secret` key, and optionally the `previous-secret` key during rotation, used to authenticate snapshot-notification callbacks from {prodname} Server.
+|""
+
+3+h|Server
+
+|server.image
+|Image for {prodname} Server instances created by pipelines.
+If empty, the operator's `ServerImageProvider` determines the image.
+|""
+
+3+h|Ingress
+
+|ingress.enabled
+|Enables the ingress resource for conductor and stage.
+|true
+
+|ingress.className
+|Optional ingress class name.
+|""
+
+|ingress.annotations
+|Extra ingress annotations.
+|{}
+
+|ingress.tls.enabled
+|Enables the TLS section on the ingress.
+|false
+
+|ingress.tls.secretName
+|Secret name used when TLS is enabled.
+|""
+
+3+h|Database
 
 |database.enabled
 |Enables Helm to install PostgreSQL.
@@ -138,21 +225,23 @@ If no value is specified, Helm creates a ConfigMap automatically.
 
 |database.auth.existingSecret
 |Name of the secret that stores the `username` and `password` that the platform uses to authenticate with the database.
-If no value is specified, Helm automatically creates a secret based on the credentials that you provide in the`database.auth.username` and `database.auth.password` properties.
+If no value is specified, Helm automatically creates a secret based on the credentials that you provide in the `database.auth.username` and `database.auth.password` properties.
 
 If you provide a value for this property, do not set `database.auth.username` or `database.auth.password`.
 |""
 
 |database.auth.username
-|Username through which the platform connects to the database. 
+|Username through which the platform connects to the database.
 |user
 
 |database.auth.password
 |Password for the user specified by `database.auth.username`.
 |password
 
+3+h|Offset storage
+
 |offset.reusePlatformDatabase
-|Specifies whether pipelines use the configured platform database to store offsets. 
+|Specifies whether pipelines use the configured platform database to store offsets.
 To configure pipelines to use a different, dedicated database to store offsets, set the value to `false`.
 |true
 
@@ -169,23 +258,24 @@ To configure pipelines to use a different, dedicated database to store offsets, 
 |5432
 
 |offset.database.auth.existingSecret
-|Name of the secret that stores the `username` and `password` that the platform uses to authenticate with the database that stores offsets. 
-If you do not specify value, instead of using a secret to store credentials, the platform uses the values of  the `offset.database.auth.username` and `offset.database.auth.password` properties to authenticate with the database.
+|Name of the secret that stores the `username` and `password` that the platform uses to authenticate with the database that stores offsets.
+If you do not specify a value, the platform uses the values of the `offset.database.auth.username` and `offset.database.auth.password` properties to authenticate with the database.
 
 If you provide the name of a secret, do not set the `offset.database.auth.username` and `offset.database.auth.password` properties.
 |""
 
 |offset.database.auth.username
-|Username through which the platform connects to the offsets database. 
+|Username through which the platform connects to the offsets database.
 |user
 
 |offset.database.auth.password
 |Password for the offsets database user specified by `offset.database.auth.username`.
-
 |password
 
+3+h|Schema history storage
+
 |schemaHistory.reusePlatformDatabase
-|Specifies whether pipelines use the configured platform database to store the schema history. 
+|Specifies whether pipelines use the configured platform database to store the schema history.
 To configure pipelines to use a different, dedicated database to store the schema history, set the value to `false`.
 |true
 
@@ -202,8 +292,8 @@ To configure pipelines to use a different, dedicated database to store the schem
 |5432
 
 |schemaHistory.database.auth.existingSecret
-|Name of the secret that stores the `username` and `password` that the platform uses to authenticate with the database that stores the schema history. 
-If you do not specify value, instead of using a secret to store credentials, the platform uses the values of the `schemaHistory.database.auth.username` and `schemaHistory.database.auth.password` properties to authenticate with the database.
+|Name of the secret that stores the `username` and `password` that the platform uses to authenticate with the database that stores the schema history.
+If you do not specify a value, the platform uses the values of the `schemaHistory.database.auth.username` and `schemaHistory.database.auth.password` properties to authenticate with the database.
 
 If you provide the name of a secret, do not set the `schemaHistory.database.auth.username` and `schemaHistory.database.auth.password` properties.
 |""
@@ -216,6 +306,92 @@ If you provide the name of a secret, do not set the `schemaHistory.database.auth
 |Password for the schema history database user specified by `schemaHistory.database.auth.username` property.
 |password
 
+3+h|Debezium Operator
+
+|debezium-operator.enabled
+|Enables the installation of the {prodname} Operator by the chart.
+|true
+
+3+h|Pipeline
+
+|pipeline.labels
+|Map of labels to apply to `DebeziumServer` custom resources created by pipelines.
+These labels are merged with the internal `debezium.io/conductor-id` label.
+|{}
+
+3+h|Monitoring
+
+|monitoring.otel.enabled
+|Enables the OpenTelemetry monitoring infrastructure.
+Requires the OpenTelemetry Operator to be installed.
+For more information, see xref:debezium-platform-monitoring-enabling[Enabling monitoring].
+|false
+
+|monitoring.otel.collector.image
+|OpenTelemetry Collector image.
+Must include the Prometheus exporter.
+If empty, the operator's default image is used.
+|""
+
+|monitoring.otel.collector.replicas
+|Number of OpenTelemetry Collector replicas.
+|1
+
+|monitoring.otel.collector.receivers.grpc.port
+|Port for the OTLP gRPC receiver.
+|4317
+
+|monitoring.otel.collector.receivers.http.port
+|Port for the OTLP HTTP receiver.
+|4318
+
+|monitoring.otel.collector.processors.batch.timeout
+|Batch processor flush timeout.
+|5s
+
+|monitoring.otel.collector.processors.batch.sendBatchSize
+|Maximum number of metrics per batch.
+|512
+
+|monitoring.otel.collector.exporters.prometheus.port
+|Port on which the Prometheus exporter listens.
+|8889
+
+|monitoring.otel.collector.exporters.prometheus.resourceToTelemetryConversion
+|Converts OpenTelemetry resource attributes to Prometheus labels.
+|true
+
+|monitoring.otel.collector.exporters.prometheus.constLabels
+|Static labels added to all exported metrics.
+|{platform: debezium}
+
+|monitoring.panels.additionalPanelsPath
+|Path to a YAML file that contains additional monitoring panels.
+Panels are merged with built-in defaults; matching IDs override built-in panels.
+For more information, see xref:debezium-platform-monitoring-custom-panels[Custom monitoring panels].
+|""
+
+|monitoring.prometheus.url
+|URL of the Prometheus instance used by the Conductor to query metrics.
+*Required* when `monitoring.otel.enabled` is `true`.
+|""
+
+|monitoring.prometheus.serviceMonitor.enabled
+|Creates a `ServiceMonitor` for automatic Prometheus scraping.
+Requires the Prometheus Operator to be installed.
+|true
+
+|monitoring.prometheus.serviceMonitor.scrapeInterval
+|Prometheus scrape interval.
+|15s
+
+|monitoring.prometheus.serviceMonitor.labels
+|Labels for Prometheus Operator `ServiceMonitor` discovery.
+Must match the `serviceMonitorSelector` labels configured in your Prometheus instance.
+|{prometheus: kube-prometheus}
+
+3+h|Other
+
 |env
 |List of environment variables to pass to the conductor.
 |[]
@@ -224,6 +400,47 @@ If you provide the name of a secret, do not set the `schemaHistory.database.auth
 == Using the platform
 
 You can use the platform UI to perform a number of different tasks.
+
+=== Defining connections
+
+Use the **Connection** section of the UI to define the connections to the database that hosts your source data and to your data sink.
+You can configure connections to any database that {prodname} supports as either a data source or destination sink.
+The connections that you create can be shared by multiple sources and destinations.
+
+[id="debezium-platform-creating-a-connection"]
+==== Creating a connection
+
+You can create a connection for any source or destination that is available in the connection catalog.
+The connection catalog lists the source databases that {prodname} can read from, and the sink destinations that {prodname} Server can write to.
+
+.Procedure
+	
+. From the platform UI, open the **Connection** menu.
+. Click **Add connection** to open the **Connection catalog** page.
+. Click **Source** or **Destination** to filter the list by connection type, and then select the required connection card.
+. In the configuration form, specify the connection name and predefined properties, and specify any custom properties in the **Additional properties** section.
+. Click **Verify** to validate the configuration and ensure that {prodname} can establish a connections with the database source or sink.
+. After you verify the connection, click **Create connection** .
+
+[.responsive]
+video::pRWXV0eeYtI[youtube, title="Create, edit and use a connection"]
+
+==== Deleting a connection
+
+.Prerequisites
+
+* The connection that you want to delete is not in use in any source or destination.
+
+.Procedure
+
+* From the platform UI, open the **Connection** menu, click the **Action** menu for the connection that you want to delete, and then click **Delete**.
+
+An error results if you attempt to delete a connection that is in use.
+If the operation returns an error, verify that the connection is no longer used in any sources or destinations, and then repeat the delete operation.
+
+==== Editing a connection
+
+To edit a connection, from the platform UI, open the **Connection** menu, click the **Action** menu for the connection that you want to edit, and then click **Edit**.
 
 === Defining sources
 
@@ -236,7 +453,9 @@ Changes to a source are reflected in every pipeline that uses it.
 
 You can use either of the following editors to configure a source:
 
-Form Editor:: Enables you to specify the name and description of the source, along with a list of properties.
+Form Editor:: Enables you to specify the name, description, and connection of the source, along with a list of properties.
+For a connection, you can select the predefined source connection, or click **Create connection**  to create a new connection. 
+For more information, see xref:debezium-platform-creating-a-connection[Creating a connection]. 
 For a complete list of the properties that are available for a connector, see the connector documentation.
 
 Smart Editor:: Provides a way to define the source configuration in JSON format. 
@@ -252,7 +471,7 @@ From the toolbar on the *Source catalog* page, select *Create using smart editor
 ====
 
 [.responsive]
-video::CVY4Y4kAs_E[youtube, title="Create, edit and remove a source"]
+video::Id9jdQO3rV4[youtube, title="Create, edit and remove a source"]
 
 
 ==== Configuring a source with the Smart Editor
@@ -346,6 +565,32 @@ Before you submit a change, a message notifies you that pipelines that use the s
 image::edit-confirmation.png[Edit source confirmation modal] 
 ====
 
+[id="debezium-platform-enable-signalling"]
+==== Enabling signaling
+
+.Prerequisites
+
+* You have sufficient access privileges to create a table on the source database.
+
+The {prodname} signaling mechanism provides a way to modify the behavior of a connector, or to trigger a one-time action. 
+In the {prodname} management platform, signaling actions are performed via the source connector's **SourceSignalChannel**.
+For more information about signaling, see {link-prefix}:{link-signalling}#debezium-signaling-enabling-source-signaling-channel[Enabling the source signaling channel].
+
+To enable the signaling for a data pipeline, you must set up signaling in the source connector configuration.
+
+image::Debezium-platform-signalling.png[Edit source confirmation modal]
+
+The signaling data collection, which you create on the source database, is designated exclusively for communicating with {prodname}.
+The signaling data collection must be unique to each connector instance. 
+
+image::Debezium-platform-signalling-modal.png[Edit source confirmation modal]
+
+. In the dialog box, provide the *Signaling collection name* and run the provided DDL query to create a signaling data collection in your source database.
+. Click *Verify* to check whether the signaling data collection is set up correctly.
+. Click *Done* to save the signaling collection.
+
+image::Debezium-platform-signalling-done.png[Signalling setup done]
+
 === Defining destinations
 
 Use the **Destination** section of the UI to specify the data sink to which the platform sends source data.
@@ -353,14 +598,16 @@ All {prodname} Server sinks are available as destination.
 When you create a destination, it can be shared between different pipelines, which means that every change to a destination will be reflected in every pipeline that uses it.
 
 [.responsive]
-video::vijxIYwOR4k[youtube, title="Create, edit and remove a destination"]
+video::7Rqz3r4KiLw[youtube, title="Create, edit and remove a destination"]
 
 ==== Creating a destination
 
 Use the **Destination** section of the UI to configure the sink destinations to which the platform sends data. 
 You can use either of the following editors to configure a destination:
 
-Form Editor:: Enables you to specify the name and description of the destination, along with a list of properties.
+Form Editor:: Enables you to specify the name, description, and connection of the destination, along with a list of properties.
+For a connection, you can select the predefined source connection, or click **Create connection** to create a new connection.
+For more information, see xref:debezium-platform-creating-a-connection[Creating a connection]. 
 For a complete list of the properties that are available for a sink connector, see the connector documentation.
 Smart Editor:: Enables you to define the sink configuration in JSON. 
 Alternately, you can extract a {prodname} Server sink configuration and automatically reformat it for use in the platform.
@@ -633,7 +880,1270 @@ The first transformation in the list processes the message first.
 
 ==== Monitoring the pipeline
 
-The {prodname} platform provides easy access to the pipeline logs.
+To assist you in monitoring activity in the pipeline, the platform provides you with quick access to pipeline logs.
+
+.Procedure
+	
 . From the platform UI, click **Pipeline**, click the name of the pipeline you want to monitor, and then click **Pipeline logs**.
 
+image::debezium-platform-pipeline-logs.png[{prodname} platform pipeline server modal]
 
+. Download the logs, toggle to full screen view, search the log for a relevant section, or click **Grep notifications** to search for the `[Notification Service]`.
+
+==== Pipeline actions
+
+To modify data pipeline components, you can use {prodname} signaling to trigger specific actions. 
+
+.Prerequisites
+	
+* Signaling is enabled for the source connector. 
+For more information see xref:debezium-platform-enable-signalling[Enabling signaling].
+	
+.Procedure
+. From the Platform UI, open the pipeline overview page, and click the **Pipeline actions** tab.
+
+image::Debezium-platform-action-list.png[{prodname} platform - Pipeline action list]
+
+. Select an action from the dropdown list. 
+A form appears that shows fields that are relevant to the selected action.
+
+. Edit the fields as needed.
++
+[NOTE]
+====
+The *Action Id* field is prefilled with a UUID string. 
+You can update the default value, but always ensure that the value is unique for each action. 
+====
+. After you finish editing the form, click **Submit** to trigger an action.
+
+
+[id="debezium-platform-iam"]
+== Identity and access management
+
+You can configure the platform to authenticate requests with an OpenID Connect (OIDC) identity provider and to authorize them with a role-based permission model.
+When IAM is enabled, the conductor validates every bearer token against the issuer's JWKS, and every API endpoint requires the corresponding permission.
+
+=== How IAM works
+
+The platform uses the following OIDC clients:
+
+* The *stage* is a public client that runs the Authorization Code flow with PKCE (`S256`).
+The browser obtains an access token from the identity provider and sends it to the conductor.
+* The *conductor* is an OAuth 2.0 resource server.
+It never starts a login flow.
+It validates the token issuer and audience, and it reads the user's roles from the token claims.
+* The *Debezium CLI* uses a public client, `dbz-cli` by default, that runs the Device Authorization Grant (RFC 8628).
+The CLI opens a browser for the user to approve the device code, and then sends the resulting access token to the conductor.
+* Automation clients, such as CI, use a confidential client with a service account or client credentials.
+
+The stage client is public and does not use a client secret.
+The browser protects the authorization code exchange with PKCE `S256`.
+The PKCE verifier and OAuth state are kept in session storage for the redirect, and access and refresh tokens are kept in memory.
+A page reload drops the tokens and the app signs in again.
+
+Permissions are attached to API endpoints.
+A role-to-permission mapping translates the roles in the token into the permissions that the conductor enforces.
+The platform ships four default role bundles, or you can define your own mappings.
+
+A separate internal credential protects the snapshot-notification callbacks that {prodname} Server sends to the conductor.
+The credential is a per-pipeline value derived from a shared secret, and the conductor injects it into each pipeline's {prodname} Server configuration.
+
+When `conductor.security.enabled` is `false` or unset, the conductor does not require authentication or authorization.
+
+=== Prerequisites
+
+* An OIDC identity provider.
+The examples in this section use Keycloak, but the conductor works with any OIDC provider that publishes a discovery document and a JWKS endpoint.
+* The platform must be served over HTTPS.
+The stage uses the browser `crypto.subtle` API to generate the PKCE challenge, and browsers expose that API only in a secure context.
+For local development, `http://localhost:<port>` is also a secure context.
+* The stage and the conductor must share an origin.
+The Helm chart's ingress serves the stage at `/` and the conductor at `/api` on the same host.
+The conductor does not provide CORS for browser requests, so do not move the stage and the conductor to different hosts.
+* The conductor must be able to reach the identity provider's issuer URL and trust its TLS certificate.
+If the identity provider uses a private CA, configure a truststore for the conductor.
+Do not disable TLS verification in a production deployment.
+
+=== Configuring the identity provider
+
+The following table lists the clients that you create in the identity provider.
+Keycloak is used as the example.
+
+// dbz#3075: CLI authentication uses the OAuth 2.0 Device Authorization Grant.
+// https://github.com/debezium/dbz/issues/3075
+[cols="1,1,1,3", options="header"]
+|===
+|Client |Type |Flow |Settings
+
+|`stage`
+|Public
+|Standard flow with PKCE `S256`
+|Redirect URI `https://<platform-domain>/*`.
+Post-logout redirect URI `https://<platform-domain>`.
+Web origin `https://<platform-domain>`.
+Requested scopes `openid`, `profile`, and `email`.
+Direct access grants disabled.
+
+|`conductor`
+|Confidential
+|No login flow
+|Used as the audience and role target.
+Add an Audience mapper that adds `conductor` to the access token to every client that calls the conductor.
+
+|`dbz-cli`
+|Public
+|Device Authorization Grant (RFC 8628)
+|No client secret.
+This is the client ID that the Debezium CLI uses by default.
+Enable the OAuth 2.0 Device Authorization Grant on the client.
+Add an Audience mapper that adds `conductor` to the access token.
+
+|`ci`, or another automation client
+|Confidential
+|Client credentials or service account
+|Add an Audience mapper that adds `conductor` to the access token.
+Do not reuse the `stage` or `debezium-cli` client.
+|===
+
+[NOTE]
+====
+The Debezium CLI uses the OAuth 2.0 Device Authorization Grant (RFC 8628).
+The CLI displays a verification URL and code, the user approves the request in a browser, and the CLI receives an access token for the conductor.
+The CLI client, `dbz-cli` by default, is public and does not use a client secret.
+Keycloak, Auth0, and other OIDC providers support this grant.
+The CLI's access token is subject to the same role-to-permission mapping as the stage.
+For information about using the CLI with the platform, see xref:operations/debezium-cli.adoc#debezium-cli-authentication[Debezium CLI authentication].
+====
+
+Create the roles that you want to map to permissions.
+The default bundles use the realm roles `dmp-admin`, `dmp-editor`, `dmp-operator`, and `dmp-viewer`.
+You can also use groups or another claim, as long as the claim value matches the role name exactly.
+
+Create the users and assign the roles.
+If you use Keycloak's User Profile feature, set `firstName` and `lastName` for every user, otherwise Keycloak rejects the login with `Account is not fully set up`.
+
+[NOTE]
+====
+The conductor's `conductor.oidc.clientId` property is the client whose `resource_access.<clientId>` roles the conductor reads.
+It is not the client that the stage uses to log in, and the browser cannot use the `conductor` client because it does not enable a login flow.
+Realm roles are resolved regardless of the `conductor.oidc.clientId` value.
+====
+
+=== Enabling IAM
+
+To enable IAM, set `conductor.security.enabled` to `true` and configure the issuer and audience.
+To enable login in the stage UI, also set `stage.oidc.issuer` and `stage.oidc.clientId`.
+
+.Procedure
+
+. Create a Secret for the internal service credential:
++
+[source,bash]
+----
+kubectl create secret generic conductor-internal-credential \
+  --from-literal=secret="$(openssl rand -hex 32)" \
+  --namespace debezium-platform
+----
+
+. Add the IAM properties to your Helm values:
++
+[source,yaml]
+----
+conductor:
+  oidc:
+    authServerUrl: https://auth.example.com/realms/dmp  # <1>
+    clientId: conductor
+    audience: conductor  # <2>
+  security:
+    enabled: true
+    roleMappings: []  # <3>
+    internalCredential:
+      existingSecret: conductor-internal-credential  # <4>
+
+stage:
+  oidc:
+    issuer: https://auth.example.com/realms/dmp  # <5>
+    clientId: stage  # <6>
+----
++
+<1> The issuer URL.
+The conductor validates the token's `iss` claim against this issuer.
+<2> Required.
+Every client that calls the conductor must add this audience to its access tokens.
+<3> Empty means that the shipped `dmp-admin`, `dmp-editor`, `dmp-operator`, and `dmp-viewer` bundles apply.
+<4> Optional, but required for authenticated snapshot-notification callbacks.
+<5> Set the stage issuer to the issuer that the browser uses.
+If this value is empty, the stage stays unauthenticated.
+The stage issuer is independent of `conductor.oidc.authServerUrl`.
+In most deployments, set both to the same issuer.
+<6> Required when `stage.oidc.issuer` is set.
+This is the public PKCE client, not `conductor.oidc.clientId`.
+
+[NOTE]
+====
+Set the stage OIDC values and `conductor.security.enabled` to `true` together.
+If the stage is configured for login but the conductor IAM is disabled, `/api/me` reports `iamEnabled: false` and the stage shows a configuration mismatch screen.
+If the conductor IAM is enabled but the stage issuer is empty, the UI remains unauthenticated and its API calls are rejected with `401`.
+====
+
+. Install or upgrade the platform:
++
+[source,bash]
+----
+helm upgrade --install debezium-platform debezium/debezium-platform \
+  --namespace debezium-platform \
+  --set database.enabled=true \
+  --set domain.name=platform.debezium.io \
+  -f iam-values.yaml
+----
+
+. Log in to the stage and verify the user's permissions.
+Obtain an access token from your identity provider, set it in the `TOKEN` environment variable, and run:
++
+[source,bash]
+----
+curl -H "Authorization: Bearer ${TOKEN}" \
+  https://platform.debezium.io/api/me
+----
+
+[NOTE]
+====
+`conductor.oidc.enabled` is a deprecated alias for `conductor.security.enabled`.
+Set only `conductor.security.enabled`.
+====
+
+=== Roles and permissions
+
+The following table lists the permissions that the conductor enforces.
+
+[cols="2,3", options="header"]
+|===
+|Permission |Grants
+
+2+h|Sources and destinations
+
+|`source:read`
+|View source definitions.
+
+|`source:write`
+|Create, edit, and delete source definitions.
+
+|`destination:read`
+|View destination definitions.
+
+|`destination:write`
+|Create, edit, and delete destination definitions.
+
+2+h|Transforms and connections
+
+|`transform:read`
+|View transformation definitions.
+
+|`transform:write`
+|Create, edit, and delete transformation definitions.
+
+|`connection:read`
+|View connection definitions.
+
+|`connection:write`
+|Create, edit, and delete connection definitions.
+
+2+h|Vaults
+
+|`vault:read`
+|View vaults.
+Excluded from the `dmp-viewer` and `dmp-operator` bundles.
+
+|`vault:write`
+|Create, edit, and delete vaults.
+Granted only by `dmp-admin` in the default bundles.
+
+2+h|Pipelines
+
+|`pipeline:read`
+|View pipelines.
+
+|`pipeline:write`
+|Create, edit, and delete pipelines.
+
+|`pipeline:operate`
+|Start, stop, restart, and trigger snapshots or signals.
+
+|`pipeline:logs`
+|Read pipeline logs.
+
+2+h|Operations
+
+|`monitoring:read`
+|View monitoring dashboards and metrics.
+
+|`alert:read`
+|View alert rules, channels, and history.
+
+|`alert:write`
+|Create, edit, and delete alert rules and channels.
+Granted only by `dmp-admin` in the default bundles.
+Alert channels can contain outbound credentials, so write access is restricted by default.
+
+|`catalog:read`
+|View the connector catalog and descriptors.
+|===
+
+The following table lists the shipped role bundles, which apply when `conductor.security.roleMappings` is empty.
+
+[cols="2,3,3", options="header"]
+|===
+|Role |Permissions |Use case
+
+|`dmp-admin`
+|All 18 permissions, including `alert:write` and `vault:write`.
+|Full administration, including vaults and alert channels.
+
+|`dmp-editor`
+|All read permissions, including `vault:read`, plus `source:write`, `destination:write`, `transform:write`, `connection:write`, `pipeline:write`, `pipeline:operate`, and `pipeline:logs`.
+|Build and operate pipelines, but cannot write vaults or alert rules and channels.
+
+|`dmp-operator`
+|All read permissions except `vault:read`, plus `pipeline:operate` and `pipeline:logs`.
+|Day-two operations: restart pipelines, trigger snapshots, and read logs, without changing configuration.
+
+|`dmp-viewer`
+|All read permissions except `vault:read`.
+|Observe pipelines and monitoring without changing configuration.
+|===
+
+If you specify `conductor.security.roleMappings`, your list replaces the shipped bundles.
+For example:
+
+[source,yaml]
+----
+conductor:
+  security:
+    roleMappings:
+      - role: platform-engineering
+        permissions: ["*"]
+      - role: sre-oncall
+        permissions:
+          - pipeline:read
+          - pipeline:operate
+          - pipeline:logs
+          - monitoring:read
+----
+
+A user who authenticates successfully but has no mapped role receives no permissions.
+The user can call `/api/me`, but every resource endpoint returns `403 Forbidden`.
+
+Use `conductor.security.bootstrapAdminRole` as a recovery path.
+The conductor grants this role every permission before it evaluates the role mappings.
+Remove the property after you correct the mapping.
+
+[source,yaml]
+----
+conductor:
+  security:
+    bootstrapAdminRole: platform-break-glass
+----
+
+Role names are compared with the claim values byte for byte.
+Do not rely on case-insensitive matching, and do not rename a role only in the identity provider.
+
+=== Verifying access
+
+The `/api/me` endpoint returns the authenticated user's identity and effective permissions.
+The stage uses this endpoint to determine which actions to show.
+Permissions are not read from the ID token.
+
+[source,json]
+----
+{
+  "iamEnabled": true,
+  "subject": "bob",
+  "username": "bob",
+  "email": "bob@example.com",
+  "roles": ["dmp-viewer"],
+  "permissions": [
+    "alert:read",
+    "transform:read",
+    "destination:read",
+    "connection:read",
+    "pipeline:read",
+    "monitoring:read",
+    "catalog:read",
+    "source:read"
+  ]
+}
+----
+
+When IAM is disabled, `/api/me` returns `"iamEnabled": false`, a `permissions` array that contains `"*"`, and `null` for the identity fields.
+
+=== Internal service credential
+
+When IAM is enabled, the conductor protects `/api/internal/*` with a per-pipeline credential.
+The endpoint receives snapshot-notification callbacks from {prodname} Server, so it is not called by a user and does not carry an OIDC token.
+
+The conductor derives the credential from the `secret` key in the configured Secret and the pipeline ID.
+It injects the credential into each pipeline's {prodname} Server configuration as `notification.http.authorization`.
+A credential minted for one pipeline is rejected for another pipeline.
+
+To rotate the credential without breaking callbacks:
+
+. Put the new value in the `secret` key and the old value in the `previous-secret` key.
+. Roll the conductor and the pipeline servers.
+Both values are accepted during the rotation.
+. After every pipeline carries the new credential, remove the `previous-secret` key.
+
+==== Staged enablement for existing deployments
+
+If you enable IAM on a deployment that already has running pipelines, first provision the credential and redeploy the pipelines before you enable enforcement:
+
+. Create the Secret and set `conductor.security.internalCredential.existingSecret`.
+Leave `conductor.security.enabled` set to `false` or unset.
+. Redeploy each pipeline so its {prodname} Server receives the `notification.http.authorization` property.
+. Set `conductor.security.enabled` to `true`.
+
+If you enable the secret and enforcement in the same step, snapshot notifications are rejected for any pipeline that has not yet rolled.
+Data replication continues, but snapshot progress in the UI is missing until the pipeline is redeployed.
+
+[NOTE]
+====
+The credential only protects callbacks when the {prodname} Server build supports the `notification.http.authorization` property.
+Use a server build that includes this support.
+====
+
+=== Browser and TLS requirements
+
+* Serve the platform over HTTPS.
+The stage uses `crypto.subtle` for the PKCE `S256` challenge, and browsers expose it only in a secure context.
+A local `http://localhost:<port>` deployment is also a secure context.
+* If the platform is served over HTTPS, serve the identity provider over HTTPS as well.
+Otherwise, the browser blocks the stage's discovery and token requests as mixed content.
+* Add the platform origin to the `stage` client's Web Origins.
+The stage calls the identity provider's discovery and token endpoints cross-origin.
+* Keep the stage and the conductor on the same origin.
+The chart's ingress routes `/` to the stage and `/api` to the conductor.
+The conductor does not provide CORS for browser requests.
+* Make sure that the conductor trusts the identity provider's certificate.
+If the identity provider uses a private CA, mount a truststore in the conductor.
+Do not disable TLS verification in a production deployment.
+
+=== Troubleshooting
+
+[cols="2,3", options="header"]
+|===
+|Symptom |Resolution
+
+|Every request returns `401 Unauthorized`.
+|Check that the request includes a valid bearer token, that the token has not expired, that the issuer matches `conductor.oidc.authServerUrl`, and that the token contains the audience configured in `conductor.oidc.audience`.
+Also verify that the conductor can reach the identity provider and trust its certificate.
+
+|An authenticated user receives `403 Forbidden`.
+|Call `/api/me` and check the `roles` and `permissions` arrays.
+The user's roles might not be mapped, or the mapped bundle might not include the required permission.
+
+|The browser reports `Crypto.subtle is available only in secure contexts`.
+|Serve the platform over HTTPS.
+For local development, use `http://localhost:<port>`.
+
+|The browser blocks discovery or token requests with a CORS error.
+|Add the platform origin to the `stage` client's Web Origins.
+
+|The identity provider returns `invalid_redirect_uri`.
+|Add `https://<platform-domain>/*` to the `stage` client's valid redirect URIs.
+
+|Keycloak rejects the login with `Account is not fully set up`.
+|Set `firstName` and `lastName` for the user.
+Keycloak's User Profile feature requires them.
+
+|Snapshot notifications return `401` after IAM is enabled.
+|Redeploy each pipeline so its {prodname} Server receives the credential.
+For existing deployments, follow the staged enablement procedure.
+
+|Data replication works but the snapshot progress is missing.
+|The snapshot notifications were rejected.
+Redeploy the pipeline to apply the credential, then trigger the snapshot again.
+
+|`/api/me` returns `"iamEnabled": false` unexpectedly.
+|Verify that `conductor.security.enabled` is `true` and that the conductor pod rolled after the change.
+|===
+
+=== Security best practices
+
+* Grant the smallest permission set that each role needs.
+Prefer the shipped bundles or a narrower custom mapping over `"*"`.
+* Use separate clients for the stage, the CLI, and CI automation.
+Do not share the public stage client with automation.
+* Keep access-token lifetimes short, and rely on refresh tokens or a new login when a token expires.
+* Use HTTPS with a certificate that the browser and the conductor trust.
+Do not disable TLS verification.
+* Protect the internal credential Secret with Kubernetes RBAC.
+Do not commit the secret value or print it in logs.
+* Rotate the internal credential by using the `previous-secret` key, and remove the previous value after all pipelines have rolled.
+* Use `conductor.security.bootstrapAdminRole` only as a temporary recovery mechanism.
+
+== Pipeline monitoring
+
+The {prodname} Management Platform provides built-in monitoring capabilities that enable you to observe pipeline health and performance directly from the Stage UI.
+By using the integrated monitoring dashboard, you can track key metrics such as event throughput, replication lag, queue utilization, and snapshot progress without requiring external monitoring tools or separate authentication.
+
+The monitoring infrastructure is based on industry-standard open-source components: link:https://opentelemetry.io/[OpenTelemetry] for metrics collection and link:https://prometheus.io/[Prometheus] for metrics storage.
+
+[id="debezium-platform-monitoring-architecture"]
+=== Monitoring architecture
+
+The monitoring system consists of the following components working together to collect, store, and display pipeline metrics:
+
+{prodname} Server:: Each pipeline runs as a {prodname} Server instance that exports metrics via OpenTelemetry (OTLP protocol).
+OpenTelemetry Collector:: Receives metrics from all {prodname} Server instances and exports them in Prometheus format.
+Prometheus:: Scrapes metrics from the OpenTelemetry Collector and stores them as time-series data.
+Conductor API:: Queries Prometheus to retrieve metrics and serves them to the Stage UI through a REST API. The Conductor substitutes pipeline-specific identifiers into predefined queries and enforces access control.
+Stage UI:: Displays interactive monitoring dashboards with configurable time ranges and auto-refresh.
+
+image::debezium-platform-monitoring-architecture.svg[{prodname} platform monitoring architecture]
+
+[id="debezium-platform-monitoring-dashboard"]
+=== Monitoring dashboard
+
+To access the monitoring dashboard for a pipeline, navigate to the pipeline detail page and click the **Monitoring** tab.
+
+image::debezium-platform-monitoring-dashboard.png[{prodname} platform monitoring dashboard]
+
+The monitoring dashboard provides the following controls:
+
+Time range:: Select the time window for the displayed metrics.
+Available presets include 5 minutes, 15 minutes, 30 minutes, 1 hour, 6 hours, 12 hours, and 24 hours.
+You can also specify a custom time range with specific start and end timestamps.
+
+Refresh interval:: Configure how often the dashboard automatically refreshes its data.
+Available options include off (manual refresh), 15 seconds, 30 seconds, 1 minute, and 5 minutes.
+
+image::debezium-platform-monitoring-toolbar.png[{prodname} platform monitoring toolbar]
+
+[id="debezium-platform-monitoring-panels"]
+=== Built-in monitoring panels
+
+The platform ships with a set of built-in monitoring panels organized into the following categories: streaming and snapshot.
+
+==== Streaming panels
+
+The streaming panels display metrics about the ongoing change data capture process.
+
+image::debezium-platform-monitoring-streaming-panels.png[{prodname} platform streaming monitoring panels]
+
+[cols="1,1,3", options="header"]
+|===
+|Panel |Unit |Description
+
+|Streaming Event Count Rate
+|events/s
+|Rate of streaming change data capture events per second, grouped by event type (create, update, delete). Displayed as an area chart.
+
+|Source Lag
+|seconds
+|Time between a change occurring in the source database and {prodname} processing it. Displayed as a line chart.
+
+|Time Since Last Event
+|seconds
+|Elapsed time since the last change event was processed. Useful for detecting stalled pipelines. Displayed as a line chart.
+
+|Erroneous Events Rate
+|events/s
+|Rate of events that resulted in an error during processing. Displayed as a line chart.
+
+|Events Filtered Rate
+|events/s
+|Rate of events excluded by the connector filter configuration. Displayed as an area chart.
+
+|Committed Transactions Rate
+|transactions/s
+|Rate of committed transactions processed from the source database. Displayed as an area chart.
+
+|Connection Status
+|--
+|Whether the connector is connected to the source database and listening for changes. Displayed as a donut chart.
+
+|Queue Utilization
+|%
+|Percentage of the internal event queue currently in use. High utilization may indicate that the destination cannot keep up with the source. Displayed as a donut chart.
+
+|Queue Size Utilization
+|%
+|Percentage of the internal event queue byte capacity currently in use. Displayed as a donut chart.
+|===
+
+==== Snapshot panels
+
+The snapshot panels display metrics about the initial snapshot process when a pipeline first starts or when a snapshot is triggered.
+
+The following image shows the snapshot panels while a snapshot is in progress:
+
+image::debezium-platform-monitoring-snapshot-running-panels.png[{prodname} platform snapshot monitoring panels - snapshot in progress]
+
+The following image shows the snapshot panels after the snapshot has completed:
+
+image::debezium-platform-monitoring-snapshot-panels.png[{prodname} platform snapshot monitoring panels - snapshot completed]
+
+[cols="1,1,3", options="header"]
+|===
+|Panel |Unit |Description
+
+|Snapshot Table Progress
+|tables remaining
+|Number of tables remaining to be captured during the snapshot. Displayed as a donut chart.
+
+|Snapshot Duration
+|seconds
+|Total elapsed time of the current or most recent snapshot. Displayed as a line chart.
+
+|Snapshot Status
+|--
+|Current snapshot lifecycle state: running, completed, aborted, or skipped. Displayed as a donut chart.
+|===
+
+[id="debezium-platform-monitoring-prerequisites"]
+=== Monitoring prerequisites
+
+Before you enable monitoring in the {prodname} Platform, install the following operators in your Kubernetes cluster.
+
+==== OpenTelemetry Operator (required)
+
+The link:https://github.com/open-telemetry/opentelemetry-operator[OpenTelemetry Operator] manages the `OpenTelemetryCollector` custom resource that the platform Helm chart creates.
+
+Install the operator by using Helm:
+
+[source,bash]
+----
+helm repo add open-telemetry https://open-telemetry.github.io/opentelemetry-helm-charts
+helm install opentelemetry-operator open-telemetry/opentelemetry-operator \
+  -n opentelemetry-operator-system --create-namespace \
+  --set admissionWebhooks.certManager.enabled=false \
+  --set admissionWebhooks.autoGenerateCert.enabled=true
+----
+
+[NOTE]
+====
+The preceding command uses Helm auto-generated self-signed certificates for the operator webhooks, which is suitable for development and testing environments.
+For production environments, use a proper certificate management solution such as link:https://cert-manager.io/[cert-manager] or provide your own certificates.
+See the link:https://github.com/open-telemetry/opentelemetry-helm-charts/tree/main/charts/opentelemetry-operator[OTel Operator Helm chart documentation] for all available options.
+====
+
+[IMPORTANT]
+====
+The OpenTelemetry Collector must include the **Prometheus exporter** component.
+The base `otelcol` distribution includes this component, but when the OpenTelemetry Operator is installed by using Helm, it defaults to the `otelcol-k8s` distribution, which does *not* include the Prometheus exporter.
+
+If your operator uses the `k8s` distribution, override the collector image by setting `monitoring.otel.collector.image` in your Helm values.
+For example:
+
+* Base distribution: `ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector:<version>`
+* Contrib distribution: `ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:<version>`
+
+See the link:https://github.com/open-telemetry/opentelemetry-collector-releases[opentelemetry-collector-releases] repository for available distributions and their included components.
+====
+
+==== Prometheus Operator (optional)
+
+The link:https://github.com/prometheus-operator/prometheus-operator[Prometheus Operator] is required only if you want the Helm chart to create a `ServiceMonitor` for automatic Prometheus scraping.
+It is commonly installed through the link:https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack[kube-prometheus-stack] chart:
+
+[source,bash]
+----
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
+  -n monitoring --create-namespace
+----
+
+If you already have a Prometheus instance that does not use the Prometheus Operator, see xref:debezium-platform-monitoring-external-prometheus[Using an external Prometheus instance].
+
+[id="debezium-platform-monitoring-enabling"]
+=== Enabling monitoring
+
+To enable the monitoring infrastructure, set `monitoring.otel.enabled` to `true` and provide the Prometheus URL in your Helm values.
+
+.Procedure
+
+. Create a values file or add the following to your existing Helm values:
++
+[source,yaml]
+----
+monitoring:
+  otel:
+    enabled: true
+    collector:
+      # Override the collector image if needed (see Prerequisites)
+      image: ""
+  prometheus:
+    url: "http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090"  # <1>
+    serviceMonitor:
+      enabled: true
+      labels:
+        prometheus: kube-prometheus
+----
+<1> Required. Set the URL to match your Prometheus installation. The example assumes `kube-prometheus-stack` installed in the `monitoring` namespace with default settings.
+
+. Install or upgrade the platform with the monitoring values:
++
+[source,bash]
+----
+helm upgrade --install debezium-platform debezium/debezium-platform \
+  --set database.enabled=true \
+  --set domain.name=platform.debezium.io \
+  -f monitoring-values.yaml
+----
+
+When monitoring is enabled, the Helm chart automatically:
+
+* Creates an `OpenTelemetryCollector` custom resource that is configured with OTLP receivers, a batch processor, and a Prometheus exporter.
+* Creates a `ServiceMonitor` (if `monitoring.prometheus.serviceMonitor.enabled` is `true`) for automatic Prometheus scraping.
+* Configures each pipeline's {prodname} Server to export metrics to the OpenTelemetry Collector.
+
+[id="debezium-platform-monitoring-configuration"]
+=== Monitoring configuration reference
+
+The following table lists the Helm chart properties for configuring monitoring.
+
+[cols="2,3,1", options="header"]
+|===
+|Name |Description |Default
+
+|monitoring.otel.enabled
+|Enables the OpenTelemetry monitoring infrastructure.
+Requires the OpenTelemetry Operator to be installed.
+|false
+
+|monitoring.otel.collector.image
+|OpenTelemetry Collector image.
+Must include the Prometheus exporter.
+If empty, the operator's default image is used.
+|""
+
+|monitoring.otel.collector.replicas
+|Number of OpenTelemetry Collector replicas.
+|1
+
+|monitoring.otel.collector.receivers.grpc.port
+|Port for the OTLP gRPC receiver.
+|4317
+
+|monitoring.otel.collector.receivers.http.port
+|Port for the OTLP HTTP receiver.
+|4318
+
+|monitoring.otel.collector.processors.batch.timeout
+|Batch processor flush timeout.
+|5s
+
+|monitoring.otel.collector.processors.batch.sendBatchSize
+|Maximum number of metrics per batch.
+|512
+
+|monitoring.otel.collector.exporters.prometheus.port
+|Port on which the Prometheus exporter listens.
+|8889
+
+|monitoring.otel.collector.exporters.prometheus.resourceToTelemetryConversion
+|Converts OpenTelemetry resource attributes to Prometheus labels.
+|true
+
+|monitoring.otel.collector.exporters.prometheus.constLabels
+|Static labels added to all exported metrics.
+|{platform: debezium}
+
+|monitoring.prometheus.url
+|URL of the Prometheus instance used by the Conductor to query metrics.
+*Required* when `monitoring.otel.enabled` is `true`.
+|""
+
+|monitoring.prometheus.serviceMonitor.enabled
+|Creates a `ServiceMonitor` for automatic Prometheus scraping.
+Requires the Prometheus Operator to be installed.
+|true
+
+|monitoring.prometheus.serviceMonitor.scrapeInterval
+|Prometheus scrape interval.
+|15s
+
+|monitoring.prometheus.serviceMonitor.labels
+|Labels for Prometheus Operator `ServiceMonitor` discovery.
+Must match the `serviceMonitorSelector` labels configured in your Prometheus instance.
+|{prometheus: kube-prometheus}
+
+|monitoring.panels.additionalPanelsPath
+|Path to a YAML file that contains additional monitoring panels.
+Panels are merged with built-in defaults.
+Panels with matching `id` values override the built-in panels.
+|""
+|===
+
+[id="debezium-platform-monitoring-custom-panels"]
+=== Custom monitoring panels
+
+You can extend the built-in monitoring dashboard by adding custom panels or overriding existing ones.
+Custom panels are defined in a YAML file and mounted into the Conductor container.
+
+==== Panel definition format
+
+Each panel is defined with the following fields:
+
+[source,yaml]
+----
+panels:
+  - id: my-custom-panel           # <1>
+    title: "Custom Metric"         # <2>
+    description: "Description"     # <3>
+    category: streaming            # <4>
+    query: 'rate(my_metric{service_name="{{pipeline_id}}"}[5m])'  # <5>
+    unit: ops/s                    # <6>
+    visualization:                 # <7>
+      type: line
+      suggestedStep: 15s
+----
+<1> Unique identifier. If it matches a built-in panel ID, the custom definition overrides the built-in one.
+<2> Display title shown in the dashboard.
+<3> Description shown as a tooltip.
+<4> Category grouping: `streaming` or `snapshot`.
+<5> PromQL query. Use `+{{pipeline_id}}+` as a placeholder for the pipeline identifier.
+<6> Unit label displayed on the chart axis.
+<7> Visualization configuration: `type` can be `line`, `area`, or `donut-utilization`. For more information about chart types, see the link:https://www.patternfly.org/charts/about-charts[PatternFly charts documentation].
+
+==== Adding custom panels
+
+.Procedure
+
+. Create a YAML file that contains your panel definitions (for example, `panels.yml`).
+
+. Create a Kubernetes ConfigMap from the file:
++
+[source,bash]
+----
+kubectl create configmap custom-panels \
+  --from-file=panels.yml \
+  -n debezium-platform
+----
+
+. Configure the Helm chart to mount the ConfigMap and set the panels path.
++
+You can mount the ConfigMap in two ways:
++
+--
+*Option 1: Directory mount (recommended)*
+
+Mount the ConfigMap as a directory.
+Kubernetes automatically propagates ConfigMap updates to the mounted volume, and the Conductor periodically reloads the panels file without requiring a pod restart.
+
+[source,yaml]
+----
+conductor:
+  extraVolumes:
+    - name: custom-panels
+      configMap:
+        name: custom-panels
+  extraVolumeMounts:
+    - name: custom-panels
+      mountPath: /opt/config
+      readOnly: true
+
+monitoring:
+  panels:
+    additionalPanelsPath: /opt/config/panels.yml
+----
+
+*Option 2: `subPath` mount*
+
+Mount only the specific file by using `subPath`.
+This approach avoids creating extra files in the mount directory, but Kubernetes does not automatically update `subPath` mounts when the ConfigMap changes.
+You must restart the Conductor pod to pick up changes.
+
+[source,yaml]
+----
+conductor:
+  extraVolumes:
+    - name: custom-panels
+      configMap:
+        name: custom-panels
+  extraVolumeMounts:
+    - name: custom-panels
+      mountPath: /opt/config/panels.yml
+      subPath: panels.yml
+      readOnly: true
+
+monitoring:
+  panels:
+    additionalPanelsPath: /opt/config/panels.yml
+----
+--
+
+. Upgrade the Helm release to apply the changes:
++
+[source,bash]
+----
+helm upgrade debezium-platform debezium/debezium-platform \
+  -n debezium-platform -f values.yaml
+----
+
+The Conductor automatically merges custom panels with the built-in defaults.
+Panels with matching `id` values override the corresponding built-in panels.
+
+[id="debezium-platform-monitoring-external-prometheus"]
+=== Using an external Prometheus instance
+
+If you already have a Prometheus instance running in your cluster and you do not use the Prometheus Operator, you can point the platform to your existing Prometheus and disable the `ServiceMonitor`.
+
+.Procedure
+
+. Set `monitoring.prometheus.url` to the URL of your Prometheus instance and disable the `ServiceMonitor`:
++
+[source,yaml]
+----
+monitoring:
+  otel:
+    enabled: true
+  prometheus:
+    url: "http://prometheus.monitoring.svc.cluster.local:9090"
+    serviceMonitor:
+      enabled: false
+----
+
+. Add a scrape configuration to your Prometheus configuration to scrape the OpenTelemetry Collector:
++
+[source,yaml]
+----
+scrape_configs:
+  - job_name: 'otel-collector'
+    scrape_interval: 15s
+    static_configs:
+      - targets: ['debezium-platform-otel-collector-collector.<namespace>.svc.cluster.local:8889']
+----
++
+Replace `<namespace>` with the namespace where the {prodname} Platform is deployed.
+
+
+[id="debezium-platform-alerting"]
+== Alerting
+
+The {prodname} Management Platform provides built-in alerting capabilities that evaluate threshold-based rules against existing monitoring panels and notify you when pipeline performance or health degrades.
+Alerting rules evaluate globally across all pipelines, including pipelines created after the rule is defined, without requiring custom PromQL queries.
+
+Alerts are managed natively by the Conductor backend, visualized in the platform UI, and dispatched through configurable external notification channels.
+
+[id="debezium-platform-alerting-prerequisites"]
+=== Alerting prerequisites
+
+Alerting evaluates the same metrics that the monitoring dashboard displays, and it queries the same Prometheus instance.
+Before you create alert rules, complete the following prerequisites.
+
+* Enable monitoring by setting `monitoring.otel.enabled` to `true`.
++
+For more information, see xref:debezium-platform-monitoring-enabling[Enabling monitoring].
+* Set `monitoring.prometheus.url` to the URL of the Prometheus instance that stores your pipeline metrics.
+* To use email notification channels, configure an SMTP server by setting the `alerting.email.*` properties.
++
+For more information, see xref:debezium-platform-alerting-configuration[Alerting configuration reference].
+
+If monitoring is not enabled, the alert evaluation engine has no metrics to query, and rules that you create never transition out of the OK state.
+
+[id="debezium-platform-alerting-architecture"]
+=== Alerting architecture and lifecycle
+
+The alerting engine is embedded in the Conductor service and reuses the monitoring infrastructure, querying the same Prometheus instance.
+It consists of the following components:
+
+Alert REST API:: Manages alert rules and notification channels, and serves alert events and status summaries.
+Alert Evaluation Engine:: Evaluates all enabled rules against Prometheus metric series across all active pipelines, on a periodic loop (every 60 seconds by default).
+Alert State Manager:: Maintains the state machine and incident records in the platform database for each rule and pipeline pair.
+Notification Dispatcher:: Delivers notifications to the email and webhook channels that are attached to a rule, when alerts fire or resolve.
+
+The dispatcher sends to external channels only.
+In-app alerting uses no channel: the Alert State Manager persists states and incidents to the platform database, and the platform UI reads them from the Alert REST API.
+Alerts are therefore always visible in the platform UI, even for rules that have no channels attached.
+
+==== Alert lifecycle
+
+For each rule and pipeline pair, the evaluation engine tracks one of the following states, which together suppress noise from transient metric spikes:
+
+OK:: The metric value is within the threshold.
+Pending:: The metric has breached the threshold, but has not held the condition for the configured duration.
++
+No notification is sent while an alert is pending.
+If the metric recovers before the duration expires, the alert resets silently to OK.
+Firing:: The condition has held for the full duration, or the rule specifies a duration of zero.
++
+The platform creates an incident record and dispatches notifications to all attached channels.
+
+When a firing alert recovers, the state returns to OK and the platform closes the incident with a resolution timestamp.
+Incidents in the platform UI therefore show a status of either `Firing` or `Resolved`.
+
+[NOTE]
+====
+An alert dispatches one notification when it fires, and one when it resolves.
+Notifications are not repeated while the alert remains firing.
+====
+
+==== Metric staleness and no-data handling
+
+If a pipeline pod stops or crashes, Prometheus marks its time series as stale and the engine stops receiving data for that pipeline.
+The engine then keeps the last known state: firing alerts stay firing, and pending alerts stay pending.
+
+Critical alerts therefore remain visible during an outage, instead of clearing silently when metrics stop arriving.
+When the pipeline recovers and metrics resume, the engine transitions the alert based on the new values.
+
+[id="debezium-platform-managing-alert-rules"]
+=== Managing alert rules
+
+From the platform UI, open the **Alerts** menu and click **Rules** to view, create, edit, enable, disable, and delete alert rules.
+
+image::debezium-platform-alert-rules.png[{prodname} platform alert rules list]
+
+==== Anatomy of an alert rule
+
+An alert rule specifies the condition under which an alert should be triggered:
+
+Name:: A unique identifier for the rule.
+The name must be a lowercase RFC 1123 subdomain, that is, it can contain lowercase alphanumeric characters, hyphens, and dots.
+Description:: An optional explanation of the purpose or context of the rule.
+Metric panel:: The monitoring panel to evaluate, selected from the built-in streaming and snapshot panels or custom panels.
+Reduce function:: The aggregation method used to collapse the panel's time-series data into a single scalar value:
++
+--
+* `last` (default): Evaluates the most recent metric value.
+Recommended for gauge metrics such as source lag, queue utilization, and connection status.
+* `avg`: Calculates the average value across the evaluation window.
+Recommended for rate metrics, to smooth out transient spikes.
+* `min`: Calculates the minimum value across the evaluation window.
+* `max`: Calculates the maximum value across the evaluation window.
+* `sum`: Calculates the sum of metric values across the evaluation window.
+--
+Evaluation window:: The historical time window used by the reduce function (between 1 minute and 1 hour; default is 5 minutes).
+This field is hidden when the reduce function is set to `last`.
+Operator and threshold:: The comparison operator (greater than, greater than or equal to, less than, less than or equal to, equal to, or not equal to) and numeric threshold.
+The unit of measurement matches the selected monitoring panel.
++
+[NOTE]
+====
+If a metric value is not a number, every comparison operator evaluates to `false`.
+Gaps in a metric series therefore do not trigger an alert.
+====
+Duration:: The noise suppression period during which the condition must continuously hold before firing (options include Immediately, 1 minute, 2 minutes, 5 minutes, 10 minutes, 15 minutes, and 30 minutes).
+Severity:: The urgency level of the alert:
++
+--
+* `Critical` (danger visual indicator): Counted in the global alert badge.
+* `Warning` (warning visual indicator): Counted in the global alert badge.
+* `Info` (informational visual indicator): Displayed in the incident history, but excluded from the global alert badge.
+--
+Notification channels:: One or more external notification channels to notify in addition to in-app visibility.
+
+==== Creating an alert rule
+
+.Procedure
+
+. From the platform UI, open the **Alerts** menu, and then click **Rules**.
+. Click **Create Rule**.
+. In the rule creation form, enter a unique **Name** and an optional **Description**.
+. Select the target **Metric** panel from the dropdown.
+. Choose the **Reduce** function and specify the **Evaluation window** if applicable.
+. Select the comparison operator and enter the **Threshold** value.
+. Set the **Duration** for noise suppression.
+. Select the **Severity** level.
+. (Optional) Select one or more **Notification channels** to receive alerts.
+. Click **Create Rule**.
+
+image::debezium-platform-create-alert-rule.png[{prodname} platform create alert rule]
+
+==== Enabling, disabling, and deleting rules
+
+* To pause an alert rule without deleting its definition (for example, during scheduled maintenance), toggle the **Status** switch in the rules table.
+* To edit a rule, click the action menu next to the rule and select **Edit**.
+* To delete a rule, click the action menu next to the rule and select **Delete**.
+
+[id="debezium-platform-notification-channels"]
+=== Notification channels
+
+Alerts always appear within the platform UI and update the global header badge.
+To receive external alerts, from the platform UI, open the **Alerts** menu, click **Channels**, and then configure a notification channel.
+
+image::debezium-platform-notification-channels.png[{prodname} platform notification channels]
+
+Notification channels are reusable resources: multiple alert rules can share the same channel, and a single rule can dispatch to multiple channels.
+
+The platform supports two external channel types:
+
+Email:: Sends alert notifications over SMTP to a list of email recipients.
+You can customize the email subject line by using templates with placeholders such as `+{{rule_name}}+` and `+{{severity}}+`.
+If you do not specify a subject template, the platform uses `+Debezium Alert: {{rule_name}} - {{severity}}+`.
++
+Email channels require an SMTP server.
+If you do not set the `alerting.email.host` and `alerting.email.from` chart properties, the platform does not configure a mail sender, and email notifications cannot be delivered.
+For more information, see xref:debezium-platform-alerting-configuration[Alerting configuration reference].
+Webhook:: Sends HTTP POST requests with a JSON payload to external systems, enabling integrations with tools such as Slack, PagerDuty, OpsGenie, and Microsoft Teams.
+
+==== Webhook payload structure
+
+When an alert fires or resolves, the webhook notifier sends an HTTP POST request containing a structured JSON payload:
+
+[source,json,options="nowrap"]
+----
+{
+  "version": "1",
+  "status": "firing",
+  "alert": {
+    "ruleName": "high-source-lag",
+    "severity": "CRITICAL",
+    "pipelineId": "inventory-pipeline",
+    "pipelineName": "inventory-pipeline",
+    "value": 15.2,
+    "threshold": 10.0,
+    "operator": "GREATER_THAN",
+    "message": "Source lag (15.2s) exceeded threshold (10.0s)",
+    "firedAt": "2026-11-02T14:30:00Z",
+    "resolvedAt": null
+  }
+}
+----
+
+The `resolvedAt` field is always present.
+Its value is `null` while the alert is firing.
+When the alert clears, a corresponding payload is sent in which `status` is set to `resolved` and `resolvedAt` contains the resolution timestamp.
+
+==== Webhook delivery and retries
+
+If a webhook delivery fails, the platform retries it up to the number of attempts set by the `alerting.webhook.maxAttempts` property (3 by default).
+Design your webhook receiver to be idempotent, because a single alert transition can result in more than one delivery attempt.
+You can also tune the connection and read timeouts.
+For more information, see xref:debezium-platform-alerting-configuration[Alerting configuration reference].
+
+==== Webhook security and SSRF protection
+
+To prevent Server-Side Request Forgery (SSRF) within the Kubernetes cluster, the webhook notifier validates target URLs when sending notifications.
+By default, requests to private, loopback, and link-local IP address ranges are blocked.
+
+If you want to send notifications to a receiver that runs inside the cluster, for example during development or testing, set the `alerting.webhook.allowPrivateNetworks` property to `true`.
+
+[WARNING]
+====
+Setting `alerting.webhook.allowPrivateNetworks` to `true` disables SSRF protection, which enables alert rules to reach internal cluster endpoints.
+Do not enable this property in production environments.
+====
+
+==== Creating and testing notification channels
+
+.Procedure
+
+. From the platform UI, open the **Alerts** menu, and then click **Channels**.
+. Click **Create Channel**.
+. Enter a **Name** and select the channel **Type** (Email or Webhook).
+. Configure the channel settings:
++
+* For **Email**, add one or more recipient email addresses and an optional subject template.
+* For **Webhook**, provide the endpoint URL, HTTP method, and optional HTTP headers (for authentication tokens).
+. Click **Create Channel**.
+. To verify connectivity, open the action menu for the channel in the table and click **Test**.
+
+image::debezium-platform-create-notification-channel.png[{prodname} platform create notification channel]
+
+[id="debezium-platform-alert-events"]
+=== Alert events and history
+
+The platform tracks every alert occurrence as an incident from initial firing to resolution.
+To review active and past alerts, from the platform UI, open the **Alerts** menu, and then click **Events**.
+
+image::alert-history.gif[{prodname} platform alert events]
+
+==== Global alert badge
+
+The application header displays a persistent alert badge visible across all platform pages.
+The badge reflects the total count of active `Critical` and `Warning` alerts across all pipelines, colored according to the highest active severity:
+
+* Red indicator: One or more `Critical` alerts are currently firing.
+* Amber indicator: One or more `Warning` alerts are currently firing, with no `Critical` alerts.
+
+Clicking the badge opens the **Events** page pre-filtered to currently firing incidents.
+
+==== Reviewing incidents
+
+The incidents table lists alert events in reverse chronological order:
+
+* Each row shows the alert severity, rule name, affected pipeline, status (Firing or Resolved), start time, and total duration.
+* Active firing incidents are pinned to the top of the table.
+* Expanding an incident row displays detailed information, including the observed metric value, threshold, error message, and exact timestamps.
+* Clicking the pipeline name in an incident navigates directly to the pipeline's monitoring dashboard.
+* You can filter incidents by severity, status, pipeline, rule, and date ranges.
+
+==== Incident retention and cleanup
+
+The platform includes a scheduled background cleanup task that purges resolved incidents that are older than the retention period (30 days by default).
+By default, the task runs every 24 hours.
+Actively firing incidents are retained indefinitely until they are resolved.
+
+To change the retention period or how often the cleanup task runs, set the `alerting.history.retention` and `alerting.history.cleanup.interval` properties.
+For more information, see xref:debezium-platform-alerting-configuration[Alerting configuration reference].
+
+[id="debezium-platform-alerting-configuration"]
+=== Alerting configuration reference
+
+The following table lists the Helm chart properties for configuring alerting.
+
+[cols="2,3,1", options="header"]
+|===
+|Name |Description |Default
+
+3+h|Evaluation
+
+|alerting.evaluation.interval
+|How often the alert evaluation engine runs.
+Accepts duration strings, such as `30s`, `60s`, or `5m`.
+|60s
+
+3+h|History
+
+|alerting.history.retention
+|How long resolved alert events are kept before cleanup.
+|30d
+
+|alerting.history.cleanup.interval
+|How often the history cleanup job runs.
+|24h
+
+3+h|Webhook notifications
+
+|alerting.webhook.allowPrivateNetworks
+|Allows webhook URLs to resolve to private, loopback, or link-local IP addresses.
+When the value is `false`, SSRF protection blocks requests to non-public addresses.
+|false
+
+|alerting.webhook.maxAttempts
+|Maximum number of delivery attempts for webhook notifications.
+|3
+
+|alerting.webhook.connectTimeout
+|Connection timeout for webhook HTTP calls, specified as an ISO 8601 duration.
+|5S
+
+|alerting.webhook.readTimeout
+|Read timeout for webhook HTTP calls, specified as an ISO 8601 duration.
+|10S
+
+3+h|Email notifications
+
+|alerting.email.host
+|SMTP server hostname.
+Email notifications are disabled unless you specify a value.
+|""
+
+|alerting.email.port
+|SMTP server port.
+|587
+
+|alerting.email.from
+|Sender email address for alert notifications.
+|""
+
+|alerting.email.startTls
+|STARTTLS mode.
+Valid values are `DISABLED`, `OPTIONAL`, and `REQUIRED`.
+|REQUIRED
+
+|alerting.email.auth.existingSecret
+|Name of an existing Kubernetes secret that contains the `username` and `password` keys that the platform uses to authenticate with the SMTP server.
+If you do not specify a value, the platform connects to the SMTP server without authentication.
+|""
+|===

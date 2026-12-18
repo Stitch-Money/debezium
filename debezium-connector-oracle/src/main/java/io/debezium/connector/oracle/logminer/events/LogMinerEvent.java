@@ -21,27 +21,29 @@ public class LogMinerEvent {
     private final EventType eventType;
     private final Scn scn;
     private final TableId tableId;
-    private final String rowId;
+    private final RowIdCodec.Packed rowId;
     private final String rsId;
-    private final Instant changeTime;
-
-    // These are purposely only used by the bufferless implementation
-    private String transactionId;
-    private Long transactionSequence;
+    private final long changeTime;
+    private final long transactionSequence;
 
     public LogMinerEvent(LogMinerEventRow row) {
-        this(row.getEventType(), row.getScn(), row.getTableId(), row.getRowId(), row.getRsId(), row.getChangeTime());
-        this.transactionId = row.getTransactionId();
-        this.transactionSequence = row.getTransactionSequence();
+        this(row.getEventType(), row.getScn(), row.getTableId(), RowIdCodec.encode(row.getRowId()), row.getRsId(), row.getChangeTime().toEpochMilli(),
+                row.getTransactionSequence() == null ? 0L : row.getTransactionSequence());
     }
 
-    public LogMinerEvent(EventType eventType, Scn scn, TableId tableId, String rowId, String rsId, Instant changeTime) {
+    /**
+     * Creates an event from its stored values, when a {@link LogMinerRedoEvent} is read back from a buffer, with the row id
+     * in its packed form and the change time in epoch milliseconds as the event holds them.
+     */
+    protected LogMinerEvent(EventType eventType, Scn scn, TableId tableId, RowIdCodec.Packed rowId, String rsId, long changeTime,
+                            long transactionSequence) {
         this.eventType = eventType;
         this.scn = scn;
         this.tableId = tableId;
         this.rowId = rowId;
         this.rsId = rsId;
         this.changeTime = changeTime;
+        this.transactionSequence = transactionSequence;
     }
 
     public EventType getEventType() {
@@ -56,8 +58,13 @@ public class LogMinerEvent {
         return tableId;
     }
 
-    public String getRowId() {
+    public RowIdCodec.Packed getRowId() {
         return rowId;
+    }
+
+    public String getRowIdAsString() {
+        // Given this method decodes the value inline, it should be used infrequently.
+        return RowIdCodec.decode(rowId);
     }
 
     public String getRsId() {
@@ -65,17 +72,21 @@ public class LogMinerEvent {
     }
 
     public Instant getChangeTime() {
-        return changeTime;
+        return Instant.ofEpochMilli(changeTime);
     }
 
-    // Only populated by the unbuffered implementation
-    public String getTransactionId() {
-        return transactionId;
-    }
-
-    // Only populated by the unbuffered implementation
-    public Long getTransactionSequence() {
+    /**
+     * @return the row's {@code SEQUENCE#}, its position within the transaction
+     */
+    public long getTransactionSequence() {
         return transactionSequence;
+    }
+
+    /**
+     * @return whether the event undoes earlier changes of its transaction, a {@code ROLLBACK TO SAVEPOINT}
+     */
+    public boolean isRollbackFlag() {
+        return false;
     }
 
     @Override
@@ -93,13 +104,12 @@ public class LogMinerEvent {
                 Objects.equals(rowId, that.rowId) &&
                 Objects.equals(rsId, that.rsId) &&
                 Objects.equals(changeTime, that.changeTime) &&
-                Objects.equals(transactionId, that.transactionId) &&
-                Objects.equals(transactionSequence, that.transactionSequence);
+                transactionSequence == that.transactionSequence;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(eventType, scn, tableId, rowId, rsId, changeTime, transactionId, transactionSequence);
+        return Objects.hash(eventType, scn, tableId, rowId, rsId, changeTime, transactionSequence);
     }
 
     @Override
@@ -108,10 +118,9 @@ public class LogMinerEvent {
                 "eventType=" + eventType +
                 ", scn=" + scn +
                 ", tableId=" + tableId +
-                ", rowId='" + rowId + '\'' +
+                ", rowId='" + RowIdCodec.decode(rowId) + '\'' +
                 ", rsId=" + rsId +
                 ", changeTime=" + changeTime +
-                ", transactionId=" + transactionId +
                 ", transactionSequence=" + transactionSequence +
                 '}';
     }

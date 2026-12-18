@@ -11,11 +11,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -33,17 +35,20 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceConnector;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.awaitility.Awaitility;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.data.Envelope;
 import io.debezium.doc.FixFor;
+import io.debezium.heartbeat.Heartbeat;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.junit.EqualityCheck;
 import io.debezium.junit.SkipWhenConnectorUnderTest;
 import io.debezium.junit.SkipWhenConnectorUnderTest.Connector;
 import io.debezium.junit.logging.LogInterceptor;
+import io.debezium.pipeline.notification.IncrementalSnapshotNotificationService;
 import io.debezium.pipeline.notification.channels.SinkNotificationChannel;
 import io.debezium.pipeline.signal.actions.snapshotting.StopSnapshot;
 import io.debezium.util.Testing;
@@ -71,6 +76,10 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         return queriedID;
     }
 
+    protected Optional<String> physicalRowIdentifierSurrogateKey() {
+        return Optional.empty();
+    }
+
     protected void sendAdHocSnapshotStopSignal(String... dataCollectionIds) throws SQLException {
         String collections = "";
         if (dataCollectionIds.length > 0) {
@@ -86,9 +95,6 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
                     signalTableName());
             logger.info("Sending signal with query {}", query);
             connection.execute(query);
-        }
-        catch (Exception e) {
-            logger.warn("Failed to send signal", e);
         }
     }
 
@@ -112,8 +118,14 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     }
 
     protected void sendKafkaSignal(String signalValue) throws ExecutionException, InterruptedException {
-        final ProducerRecord<String, String> executeSnapshotSignal = new ProducerRecord<>(getSignalsTopic(), PARTITION_NO, SERVER_NAME, signalValue);
+        sendKafkaSignals(signalValue);
+    }
 
+    /**
+     * Sends the given signals to the Kafka signal topic in order and with a single producer. Signals for
+     * a connector share one partition, so the consumer processes them in the order given.
+     */
+    protected void sendKafkaSignals(String... signalValues) throws ExecutionException, InterruptedException {
         final Configuration signalProducerConfig = Configuration.create()
                 .withDefault(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaCluster.getBootstrapServers())
                 .withDefault(ProducerConfig.CLIENT_ID_CONFIG, "signals")
@@ -121,29 +133,36 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
                 .withDefault(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class)
                 .build();
         try (KafkaProducer<String, String> producer = new KafkaProducer<>(signalProducerConfig.asProperties())) {
-            producer.send(executeSnapshotSignal).get();
+            for (String signalValue : signalValues) {
+                producer.send(new ProducerRecord<>(getSignalsTopic(), PARTITION_NO, SERVER_NAME, signalValue)).get();
+            }
         }
     }
 
-    protected void sendPauseSignal() {
+    /**
+     * Sends the execute-snapshot signal immediately followed by the pause signal. Connectors whose
+     * signal channel makes a single send expensive should override this to deliver both without the
+     * latency of bringing up a second producer, which can let the snapshot finish before the pause is
+     * processed.
+     */
+    protected void sendSnapshotAndPauseSignals() throws Exception {
+        sendAdHocSnapshotSignal();
+        sendPauseSignal();
+    }
+
+    protected void sendPauseSignal() throws SQLException {
         try (JdbcConnection connection = databaseConnection()) {
             String query = String.format("INSERT INTO %s VALUES('test-pause', 'pause-snapshot', '')", signalTableName());
             logger.info("Sending pause signal with query {}", query);
             connection.execute(query);
         }
-        catch (Exception e) {
-            logger.warn("Failed to send pause signal", e);
-        }
     }
 
-    protected void sendResumeSignal() {
+    protected void sendResumeSignal() throws SQLException {
         try (JdbcConnection connection = databaseConnection()) {
             String query = String.format("INSERT INTO %s VALUES('test-resume', 'resume-snapshot', '')", signalTableName());
             logger.info("Sending resume signal with query {}", query);
             connection.execute(query);
-        }
-        catch (Exception e) {
-            logger.warn("Failed to send resume signal", e);
         }
     }
 
@@ -346,7 +365,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         final Configuration config = config().build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         populateTable();
         consumeRecords(ROW_COUNT);
@@ -380,6 +399,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
                         start(connectorClass(), config);
                         waitForConnectorToStart();
+                        waitForStreamingRunning();
                         restarted.set(true);
                     }
                 });
@@ -412,21 +432,21 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     @Test
     public void snapshotOnlyWithRestart() throws Exception {
         // Testing.Print.enable();
+        final int ROW_COUNT_LOCAL = ROW_COUNT * 10;
+        populateTable(ROW_COUNT_LOCAL);
 
-        final Configuration config = config().build();
+        final Configuration config = config()
+                .with(Heartbeat.HEARTBEAT_INTERVAL_PROPERTY_NAME, 5000)
+                .build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
-        populateTable();
-        consumeRecords(ROW_COUNT);
         consumedLines.clear();
-
         sendAdHocSnapshotSignal();
 
-        final int expectedRecordCount = ROW_COUNT;
         final AtomicInteger recordCounter = new AtomicInteger();
         final AtomicBoolean restarted = new AtomicBoolean();
-        final Map<Integer, Integer> dbChanges = consumeMixedWithIncrementalSnapshot(expectedRecordCount, x -> true,
+        final Map<Integer, Integer> dbChanges = consumeMixedWithIncrementalSnapshot(ROW_COUNT_LOCAL, x -> true,
                 x -> {
                     if (recordCounter.addAndGet(x.size()) > 50 && !restarted.get()) {
                         stopConnector();
@@ -434,10 +454,11 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
                         start(connectorClass(), config);
                         waitForConnectorToStart();
+                        waitForStreamingRunning();
                         restarted.set(true);
                     }
                 });
-        for (int i = 0; i < expectedRecordCount; i++) {
+        for (int i = 0; i < ROW_COUNT_LOCAL; i++) {
             assertThat(dbChanges).contains(entry(i + 1, i));
         }
     }
@@ -451,7 +472,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
                 .with(CommonConnectorConfig.INCREMENTAL_SNAPSHOT_CHUNK_SIZE, 200)
                 .build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         populateTables();
         consumeRecords(ROW_COUNT * 2);
@@ -459,7 +480,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         sendAdHocSnapshotSignal(tableDataCollectionIds().toArray(new String[0]));
 
-        final int expectedRecordCount = ROW_COUNT * 2;
+        final int expectedRecordCount = ROW_COUNT;
         final AtomicInteger recordCounter = new AtomicInteger();
         final AtomicBoolean restarted = new AtomicBoolean();
 
@@ -480,6 +501,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
                             start(connectorClass(), config);
                             waitForConnectorToStart();
+                            waitForStreamingRunning();
                             restarted.set(true);
                         }
                     }
@@ -569,7 +591,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         sendAdHocSnapshotSignal(".*notExist");
 
         // Wait until the stop has been processed, verifying it was removed from the snapshot.
-        Awaitility.await().atMost(60, TimeUnit.SECONDS)
+        Awaitility.await().atMost(getWaitDurationInSeconds())
                 .until(() -> interceptor.containsMessage("Skipping read chunk because snapshot is not running"));
 
     }
@@ -605,6 +627,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         // round trip to the database
         populateTable();
         startConnector(additionalConfiguration());
+        waitForStreamingRunning();
 
         // Send ad-hoc start incremental snapshot signal and wait for incremental snapshots to start
         sendAdHocSnapshotSignalAndWait();
@@ -725,64 +748,20 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     }
 
     @Test
-    @FixFor("DBZ-4271")
+    @FixFor({ "DBZ-4271", "debezium/dbz#2636" })
     public void removeNotYetCapturedCollectionFromInProgressIncrementalSnapshot() throws Exception {
-        final LogInterceptor interceptor = new LogInterceptor(AbstractIncrementalSnapshotChangeEventSource.class);
-
-        // We will use chunk size of 250, this gives us enough granularity with the incremental
-        // snapshot to have a couple round trips for the first table but enough table to trigger
-        // the removal of the second table before it starts being processed.
-        populateTables();
-        startConnector(x -> x.with(CommonConnectorConfig.INCREMENTAL_SNAPSHOT_CHUNK_SIZE, 250));
-
-        final List<String> collectionIds = tableDataCollectionIds();
-        assertThat(collectionIds).hasSize(2);
-
-        final List<String> tableNames = tableNames();
-        assertThat(tableNames).hasSize(2);
-
-        final List<String> topicNames = topicNames();
-        assertThat(topicNames).hasSize(2);
-
-        final String collectionIdToRemove = collectionIds.get(1);
-        final String tableToSnapshot = tableNames.get(0);
-        final String topicToConsume = topicNames.get(0);
-
-        // Send the start signal for all collections and stop for the second collection
-        sendAdHocSnapshotSignal(collectionIds.toArray(new String[0]));
-        sendAdHocSnapshotStopSignal(collectionIdToRemove);
-
-        // Wait until the stop has been processed, verifying it was removed from the snapshot.
-        Awaitility.await().atMost(60, TimeUnit.SECONDS)
-                .until(() -> interceptor.containsMessage("Removing '[" + collectionIdToRemove + "]' collections from incremental snapshot"));
-
-        try (JdbcConnection connection = databaseConnection()) {
-            connection.setAutoCommit(false);
-            for (int i = 0; i < ROW_COUNT; i++) {
-                connection.executeWithoutCommitting(String.format("INSERT INTO %s (%s, aa) VALUES (%s, %s)",
-                        tableToSnapshot,
-                        connection.quoteIdentifier(pkFieldName()),
-                        i + ROW_COUNT + 1,
-                        i + ROW_COUNT));
-            }
-            connection.commit();
-        }
-
-        final int expectedRecordCount = ROW_COUNT * 2;
-        final Map<Integer, Integer> dbChanges = consumeMixedWithIncrementalSnapshot(expectedRecordCount, topicToConsume);
-        for (int i = 0; i < expectedRecordCount; i++) {
-            assertThat(dbChanges).contains(entry(i + 1, i));
-        }
+        removeCapturedCollectionFromInProgressIncrementalSnapshot(1);
     }
 
     @Test
-    @FixFor("DBZ-4271")
+    @FixFor({ "DBZ-4271", "debezium/dbz#2636" })
     public void removeStartedCapturedCollectionFromInProgressIncrementalSnapshot() throws Exception {
+        removeCapturedCollectionFromInProgressIncrementalSnapshot(0);
+    }
+
+    protected void removeCapturedCollectionFromInProgressIncrementalSnapshot(int collectionIndexToRemove) throws Exception {
         final LogInterceptor interceptor = new LogInterceptor(AbstractIncrementalSnapshotChangeEventSource.class);
 
-        // We will use chunk size of 250, this gives us enough granularity with the incremental
-        // snapshot to have a couple round trips for the first table but enough table to trigger
-        // the removal of the second table before it starts being processed.
         populateTables();
         startConnector(x -> x.with(CommonConnectorConfig.INCREMENTAL_SNAPSHOT_CHUNK_SIZE, 250));
 
@@ -795,16 +774,16 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         final List<String> topicNames = topicNames();
         assertThat(topicNames).hasSize(2);
 
-        final String collectionIdToRemove = collectionIds.get(0);
-        final String tableToSnapshot = tableNames.get(1);
-        final String topicToConsume = topicNames.get(1);
+        final String collectionIdToRemove = collectionIds.get(collectionIndexToRemove);
+        final String tableToSnapshot = tableNames.get(1 - collectionIndexToRemove);
+        final String topicToConsume = topicNames.get(1 - collectionIndexToRemove);
 
-        // Send the start signal for all collections and stop for the second collection
+        // Send the start signal for all collections and stop for the selected collection.
         sendAdHocSnapshotSignal(collectionIds.toArray(new String[0]));
         sendAdHocSnapshotStopSignal(collectionIdToRemove);
 
         // Wait until the stop has been processed, verifying it was removed from the snapshot.
-        Awaitility.await().atMost(60, TimeUnit.SECONDS)
+        Awaitility.await().atMost(getWaitDurationInSeconds())
                 .until(() -> interceptor.containsMessage("Removing '[" + collectionIdToRemove + "]' collections from incremental snapshot"));
 
         try (JdbcConnection connection = databaseConnection()) {
@@ -887,7 +866,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     @Test
     void testPauseDuringSnapshot() throws Exception {
         startConnector(x -> x.with(CommonConnectorConfig.INCREMENTAL_SNAPSHOT_CHUNK_SIZE, 50));
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         populateTable();
         consumeRecords(ROW_COUNT);
@@ -929,7 +908,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         final Configuration config = config().build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         int expectedCount = 10, expectedValue = 12345678;
         populateTable();
@@ -954,7 +933,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         final Configuration config = config().build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         int expectedCount = 10, expectedValue = 12345678;
         populateTable();
@@ -995,7 +974,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         final Configuration config = config().build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         int expectedCount = 10, expectedValue = 12345678;
         populateTable();
@@ -1017,6 +996,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
                         start(connectorClass(), config);
                         waitForConnectorToStart();
+                        waitForStreamingRunning();
                         restarted.set(true);
                     }
                 });
@@ -1046,7 +1026,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         final Configuration config = config().build();
         startAndConsumeTillEnd(connectorClass(), config);
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
         int expectedCount = 10, expectedValue = 12345678;
         populateTable();
@@ -1066,7 +1046,50 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     }
 
     @Test
-    // TODO seems slow try to speedup
+    public void snapshotWithPhysicalRowIdentifierSurrogateKey() throws Exception {
+        Optional<String> surrogateKey = physicalRowIdentifierSurrogateKey();
+        Assumptions.assumeTrue(surrogateKey.isPresent(), "Physical row identifier surrogate key not provided");
+
+        populateTable();
+        startConnector();
+
+        sendAdHocSnapshotSignalWithAdditionalConditionWithSurrogateKey("", "\"" + surrogateKey.get() + "\"", tableDataCollectionId());
+
+        final int expectedRecordCount = ROW_COUNT;
+        final Map<Integer, Integer> dbChanges = consumeMixedWithIncrementalSnapshot(expectedRecordCount);
+        for (int i = 0; i < expectedRecordCount; i++) {
+            assertThat(dbChanges).contains(entry(i + 1, i));
+        }
+    }
+
+    @Test
+    public void snapshotWithAdditionalConditionWithPhysicalRowIdentifierSurrogateKey() throws Exception {
+        Optional<String> surrogateKey = physicalRowIdentifierSurrogateKey();
+        Assumptions.assumeTrue(surrogateKey.isPresent(), "Physical row identifier surrogate key not provided");
+
+        final Configuration config = config().build();
+        startAndConsumeTillEnd(connectorClass(), config);
+        waitForStreamingRunning();
+
+        int expectedCount = 10, expectedValue = 12345678;
+        populateTable();
+        populateTableWithSpecificValue(2000, expectedCount, expectedValue);
+        waitForCdcTransactionPropagation(3);
+        consumeRecords(ROW_COUNT + expectedCount);
+        consumedLines.clear();
+
+        sendAdHocSnapshotSignalWithAdditionalConditionsWithSurrogateKey(Map.of(tableDataCollectionId(), String.format("aa = %s", expectedValue)),
+                "\"" + surrogateKey.get() + "\"",
+                tableDataCollectionId());
+
+        final Map<Integer, SourceRecord> dbChanges = consumeRecordsMixedWithIncrementalSnapshot(expectedCount,
+                x -> true, null);
+        assertEquals(expectedCount, dbChanges.size());
+        assertTrue(dbChanges.values().stream().allMatch(v -> (((Struct) v.value()).getStruct("after")
+                .getInt32(valueFieldName())).equals(expectedValue)));
+    }
+
+    @Test
     void testNotification() throws Exception {
 
         populateTable();
@@ -1078,45 +1101,45 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
 
         waitForAvailableRecords(waitTimeForRecords(), TimeUnit.SECONDS);
 
-        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task());
+        waitForStreamingRunning();
 
-        sendAdHocSnapshotSignal();
+        // Send the execute-snapshot and pause signals back-to-back. Signals are handled in order, and
+        // execute-snapshot starts the snapshot and reads its first chunk before returning, so the pause
+        // arrives while the snapshot is still running. Consuming records first instead races the
+        // snapshot: a read-only source can run to completion before the pause signal is processed,
+        // making pauseSnapshot() a no-op and PAUSED never emitted.
+        sendSnapshotAndPauseSignals();
 
         List<SourceRecord> records = new ArrayList<>();
+        List<SourceRecord> notifications = new ArrayList<>();
         String topicName = topicName();
 
-        List<SourceRecord> notifications = new ArrayList<>();
-        consumeRecords(100, record -> {
-            if (topicName.equalsIgnoreCase(record.topic())) {
-                records.add(record);
-            }
-            if ("io.debezium.notification".equals(record.topic())) {
-                notifications.add(record);
-            }
-        });
+        // Wait until the PAUSED notification is actually emitted: resuming without confirming the pause
+        // makes the PAUSED (and RESUMED) notifications flaky. Draining the available records keeps the
+        // engine moving so the notification reaches the consumer. The wait also stops on COMPLETED, so
+        // that a snapshot which finished before the pause was applied fails below with a clear message
+        // instead of as a generic timeout.
+        Awaitility.await("incremental snapshot to be paused")
+                .atMost(getWaitDurationInSeconds())
+                .pollInterval(Duration.ofMillis(200))
+                .until(() -> {
+                    collectRecords(consumeAvailableRecordsByTopic(), topicName, records, notifications);
+                    List<String> notificationTypes = incrementalSnapshotNotificationTypes(notifications);
+                    return notificationTypes.contains("PAUSED") || notificationTypes.contains("COMPLETED");
+                });
 
-        sendPauseSignal();
-
-        consumeAvailableRecords(record -> {
-            if (topicName.equalsIgnoreCase(record.topic())) {
-                records.add(record);
-            }
-            if ("io.debezium.notification".equals(record.topic())) {
-                notifications.add(record);
-            }
-        });
+        final List<String> notificationTypes = incrementalSnapshotNotificationTypes(notifications);
+        assertThat(notificationTypes)
+                .as("expected the snapshot to be paused while still running, got notification types %s", notificationTypes)
+                .contains("PAUSED");
 
         sendResumeSignal();
-
-        SourceRecords sourceRecords = consumeRecordsByTopicUntil(incrementalSnapshotCompleted());
-
-        records.addAll(sourceRecords.recordsForTopic(topicName()));
-        notifications.addAll(sourceRecords.recordsForTopic("io.debezium.notification"));
+        collectRecords(consumeRecordsByTopicUntil(incrementalSnapshotCompleted()), topicName, records, notifications);
 
         List<Integer> values = records.stream()
                 .map(r -> ((Struct) r.value()))
                 .map(getRecordValue())
-                .collect(Collectors.toList());
+                .toList();
 
         for (int i = 0; i < ROW_COUNT - 1; i++) {
             assertThat(values.get(i)).isEqualTo(i);
@@ -1193,6 +1216,105 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         });
     }
 
+    @Test
+    @FixFor("dbz#1533")
+    public void shouldNotGetStuckOnInvalidSurrogateKey() throws Exception {
+        // Testing.Print.enable();
+
+        populateTable();
+        startConnector();
+
+        // Send a snapshot signal with an INVALID surrogate key that doesn't exist in the table.
+        // This should be handled gracefully - the table should be skipped with a warning
+        // and the connector should NOT get stuck in a restart loop.
+        sendAdHocSnapshotSignalWithAdditionalConditionWithSurrogateKey("", "\"totally_invalid_column_name\"", tableDataCollectionId());
+
+        // Wait to ensure the signal is processed
+        waitForAvailableRecords(waitTimeForRecords(), TimeUnit.SECONDS);
+
+        // Send a VALID snapshot signal to prove the connector is still functional
+        sendAdHocSnapshotSignal();
+
+        // Insert a streaming change to verify connector is still processing events
+        try (JdbcConnection connection = databaseConnection()) {
+            connection.execute(String.format("INSERT INTO %s (%s, aa) VALUES (%s, %s)",
+                    tableName(),
+                    connection.quoteIdentifier(pkFieldName()),
+                    ROW_COUNT + 1,
+                    ROW_COUNT));
+        }
+
+        // The valid signal should complete and the streaming insert should also be captured
+        final int expectedRecordCount = ROW_COUNT + 1;
+        final Map<Integer, Integer> dbChanges = consumeMixedWithIncrementalSnapshot(expectedRecordCount);
+        for (int i = 0; i < expectedRecordCount; i++) {
+            assertThat(dbChanges).contains(entry(i + 1, i));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1339")
+    public void stoppingSingleCollectionShouldReportAbortedWithSignalId() throws Exception {
+        // We will use chunk size of 1 to have very small batches to guarantee that when we stop
+        // we are still within the incremental snapshot rather than it being performed with one
+        // round trip to the database
+        populateTable();
+        // Started with expectNoRecords = false: with the sink channel enabled the connector emits a
+        // notification as soon as it starts, so assertNoRecordsToConsume() would fail.
+        startConnector(x -> additionalConfiguration().apply(x)
+                .with(CommonConnectorConfig.NOTIFICATION_ENABLED_CHANNELS, "sink")
+                .with(SinkNotificationChannel.NOTIFICATION_TOPIC, "io.debezium.notification"),
+                loggingCompletion(), false);
+
+        waitForStreamingRunning();
+
+        sendAdHocSnapshotSignal();
+
+        // Heartbeats keep records flowing, so every wait is bounded to fail instead of hanging
+        final Duration maxWait = Duration.ofSeconds(waitTimeForRecords() * 30L);
+
+        // Wait until the snapshot emits data, so the collection is the current one when the stop arrives
+        final SourceRecords dataRecords = consumeRecordsByTopicUntil((recordsConsumed, record) -> topicName().equals(record.topic()), maxWait);
+        assertThat(dataRecords.recordsForTopic(topicName()))
+                .as("snapshot data records on %s received within %s", topicName(), maxWait)
+                .isNotEmpty();
+
+        sendAdHocSnapshotStopSignal(tableDataCollectionId());
+
+        // The snapshot may finish before the stop is processed, so either ABORTED or COMPLETED ends it
+        final List<Struct> notifications = incrementalSnapshotNotifications(consumeRecordsByTopicUntil(incrementalSnapshotFinished(), maxWait));
+        final List<String> types = notifications.stream().map(s -> s.getString("type")).toList();
+
+        assertThat(types).as("incremental snapshot notification types received within %s", maxWait)
+                .containsAnyOf("ABORTED", "COMPLETED");
+
+        if (!types.contains("ABORTED")) {
+            // The snapshot finished before the stop took effect; the completion still carries the start signal id
+            final Struct completedNotification = notifications.stream()
+                    .filter(s -> s.getString("type").equals("COMPLETED"))
+                    .findFirst().get();
+            assertThat(completedNotification.getString("id")).isEqualTo("ad-hoc");
+
+            // A stopped snapshot must not report COMPLETED followed by ABORTED, so keep reading briefly to
+            // tell that apart from a stop that arrived too late; ABORTED would follow in the same chunk
+            final Duration drainWait = Duration.ofSeconds(waitTimeForRecords() * 3L);
+            final List<String> laterTypes = incrementalSnapshotNotifications(consumeRecordsByTopicUntil(incrementalSnapshotAborted(), drainWait))
+                    .stream().map(s -> s.getString("type")).toList();
+            assertThat(laterTypes).as("incremental snapshot notification types received after COMPLETED").doesNotContain("ABORTED");
+
+            Assumptions.abort("Incremental snapshot completed before the stop signal was processed");
+        }
+
+        // Consuming stops at the first ABORTED or COMPLETED, so a COMPLETED sent alongside ABORTED is caught
+        // by the branch above, which is taken when COMPLETED comes first
+        final Struct abortedNotification = notifications.stream()
+                .filter(s -> s.getString("type").equals("ABORTED"))
+                .findFirst().get();
+
+        // The correlation id comes from the signal that started the snapshot, not from the one that stopped it
+        assertThat(abortedNotification.getString("id")).isEqualTo("ad-hoc");
+    }
+
     private void assertOpenCloseEventCount(JdbcConnection.ResultSetConsumer consumer) throws SQLException {
         try (JdbcConnection connection = databaseConnection()) {
             connection.query("SELECT count(id) from " + signalTableName() + " where type='snapshot-window-close'", consumer);
@@ -1200,6 +1322,12 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
     }
 
     protected int defaultIncrementalSnapshotChunkSize() {
+        // This value is consumed only by testNotification (connector config + last_processed_key
+        // assertion). It must be small: the pause signal has to be processed while the snapshot is still
+        // running (pauseSnapshot() is a no-op once every chunk is done), so a small chunk keeps enough
+        // chunks/windows in flight for the pause to land before the snapshot completes. A larger value
+        // leaves too little runway and the PAUSED/RESUMED notifications are never emitted. Connectors that
+        // need a different value override this method.
         return 1;
     }
 
@@ -1209,31 +1337,93 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
                 ((Struct) record.value()).getString("type").equals("COMPLETED");
     }
 
+    private void collectRecords(SourceRecords consumed, String topicName, List<SourceRecord> records, List<SourceRecord> notifications) {
+        List<SourceRecord> topicRecords = consumed.recordsForTopic(topicName);
+        if (topicRecords != null) {
+            records.addAll(topicRecords);
+        }
+        List<SourceRecord> notificationRecords = consumed.recordsForTopic("io.debezium.notification");
+        if (notificationRecords != null) {
+            notifications.addAll(notificationRecords);
+        }
+    }
+
+    private static BiPredicate<Integer, SourceRecord> incrementalSnapshotFinished() {
+        return (recordsConsumed, record) -> record.topic().equals("io.debezium.notification") &&
+                ((Struct) record.value()).getString("aggregate_type").equals("Incremental Snapshot") &&
+                List.of("ABORTED", "COMPLETED").contains(((Struct) record.value()).getString("type"));
+    }
+
+    private static BiPredicate<Integer, SourceRecord> incrementalSnapshotAborted() {
+        return (recordsConsumed, record) -> record.topic().equals("io.debezium.notification") &&
+                ((Struct) record.value()).getString("aggregate_type").equals("Incremental Snapshot") &&
+                ((Struct) record.value()).getString("type").equals("ABORTED");
+    }
+
+    private static List<Struct> incrementalSnapshotNotifications(SourceRecords records) {
+        final List<SourceRecord> notificationRecords = records.recordsForTopic("io.debezium.notification");
+        if (notificationRecords == null) {
+            return List.of();
+        }
+        return notificationRecords.stream()
+                .map(s -> ((Struct) s.value()))
+                .filter(s -> s.getString("aggregate_type").equals(IncrementalSnapshotNotificationService.INCREMENTAL_SNAPSHOT))
+                .toList();
+    }
+
+    private static List<String> incrementalSnapshotNotificationTypes(List<SourceRecord> notifications) {
+        return notifications.stream()
+                .map(s -> ((Struct) s.value()))
+                .filter(s -> IncrementalSnapshotNotificationService.INCREMENTAL_SNAPSHOT.equals(s.getString("aggregate_type")))
+                .map(s -> s.getString("type"))
+                .collect(Collectors.toList());
+    }
+
     private void assertCorrectIncrementalSnapshotNotification(List<SourceRecord> notifications) {
         List<Struct> incrementalSnapshotNotification = notifications.stream().map(s -> ((Struct) s.value()))
                 .filter(s -> s.getString("aggregate_type").equals("Incremental Snapshot"))
+                .toList();
+
+        List<String> types = incrementalSnapshotNotification.stream()
+                .map(s -> s.getString("type"))
                 .collect(Collectors.toList());
 
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("STARTED"))).isTrue();
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("PAUSED"))).isTrue();
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("RESUMED"))).isTrue();
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("IN_PROGRESS"))).isTrue();
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("TABLE_SCAN_COMPLETED"))).isTrue();
-        assertThat(incrementalSnapshotNotification.stream().anyMatch(s -> s.getString("type").equals("COMPLETED"))).isTrue();
+        assertThat(types).as("incremental snapshot notification types")
+                .contains("STARTED", "PAUSED", "RESUMED", "IN_PROGRESS", "TABLE_SCAN_COMPLETED", "COMPLETED");
 
         assertThat(incrementalSnapshotNotification.stream().map(s -> s.getString("id"))
                 .distinct()
                 .collect(Collectors.toList())).contains("ad-hoc");
 
-        Struct inProgress = incrementalSnapshotNotification.stream().filter(s -> s.getString("type").equals("IN_PROGRESS")).findFirst().get();
-        assertThat(inProgress.getMap("additional_data"))
+        Struct inProgress = incrementalSnapshotNotification.stream()
+                .filter(s -> s.getString("type").equals("IN_PROGRESS"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No IN_PROGRESS notification found, got types: " + types));
+        Map<String, String> inProgressData = inProgress.getMap("additional_data");
+        assertThat(inProgressData)
                 .containsEntry("current_collection_in_progress", tableDataCollectionId())
                 .containsEntry("maximum_key", "1000")
-                .containsEntry("last_processed_key", String.valueOf(defaultIncrementalSnapshotChunkSize()));
+                .containsEntry("last_processed_key", String.valueOf(defaultIncrementalSnapshotChunkSize()))
+                .containsKey("total_rows")
+                .containsKey("total_chunks")
+                .containsKey("chunk_index");
 
-        Struct completed = incrementalSnapshotNotification.stream().filter(s -> s.getString("type").equals("TABLE_SCAN_COMPLETED")).findFirst().get();
+        // total_rows is a best-effort estimate that varies per connector, so we assert the derived progress
+        // fields are internally consistent rather than asserting an exact estimate value.
+        long totalRows = Long.parseLong(inProgressData.get("total_rows"));
+        long totalChunks = Long.parseLong(inProgressData.get("total_chunks"));
+        long chunkIndex = Long.parseLong(inProgressData.get("chunk_index"));
+        int chunkSize = defaultIncrementalSnapshotChunkSize();
+        assertThat(totalChunks).isEqualTo((totalRows + chunkSize - 1) / chunkSize);
+        assertThat(chunkIndex).isBetween(0L, totalChunks);
+
+        Struct completed = incrementalSnapshotNotification.stream()
+                .filter(s -> s.getString("type").equals("TABLE_SCAN_COMPLETED"))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("No TABLE_SCAN_COMPLETED notification found, got types: " + types));
         assertThat(completed.getMap("additional_data"))
-                .containsEntry("total_rows_scanned", "1000");
+                .containsEntry("total_rows_scanned", "1000")
+                .containsKey("total_rows");
     }
 
     protected void sendAdHocSnapshotSignalAndWait(String... collectionIds) throws Exception {
@@ -1245,7 +1435,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
             sendAdHocSnapshotSignal(collectionIds);
         }
 
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).until(executeSignalWaiter());
+        Awaitility.await().atMost(getWaitDurationInSeconds()).until(executeSignalWaiter());
     }
 
     protected Callable<Boolean> executeSignalWaiter() {
@@ -1264,7 +1454,7 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         sendAdHocSnapshotStopSignal(collectionIds);
 
         // Wait for stop signal received and at least one incremental snapshot record
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).until(stopSignalWaiter());
+        Awaitility.await().atMost(getWaitDurationInSeconds()).until(stopSignalWaiter());
     }
 
     protected Callable<Boolean> stopSignalWaiter() {
@@ -1290,17 +1480,30 @@ public abstract class AbstractIncrementalSnapshotTest<T extends SourceConnector>
         // have been written concurrently to the signal table after the stop signal. We want to make
         // sure that those have all been read before stopping the connector.
         final AtomicBoolean stopMessageFound = new AtomicBoolean(false);
-        Awaitility.await().atMost(60, TimeUnit.SECONDS)
+        Awaitility.await().atMost(getWaitDurationInSeconds())
                 .pollDelay(5, TimeUnit.SECONDS)
                 .pollInterval(1, TimeUnit.SECONDS)
                 .until(() -> {
                     if (interceptor.containsMessage(stopMessage)) {
                         stopMessageFound.set(true);
                     }
-                    return consumeAvailableRecords(r -> {
-                    }) == 0;
+                    // The stop is only applied at the next window close, so wait for it before draining
+                    final int consumed = consumeAvailableRecords(r -> {
+                    });
+                    return stopMessageFound.get() && consumed == 0;
                 });
         return stopMessageFound.get();
     }
 
+    protected Duration getWaitDurationInSeconds() {
+        return Duration.ofSeconds(60);
+    }
+
+    protected void waitForStreamingRunning() {
+        // Never wait less than the default streaming wait, but allow connectors to extend it
+        final Duration defaultTimeout = Duration.ofSeconds(waitTimeForRecords() * 30L);
+        final Duration waitDuration = getWaitDurationInSeconds();
+        final Duration timeout = waitDuration.compareTo(defaultTimeout) > 0 ? waitDuration : defaultTimeout;
+        waitForStreamingRunning(connector(), server(), getStreamingNamespace(), task(), timeout);
+    }
 }

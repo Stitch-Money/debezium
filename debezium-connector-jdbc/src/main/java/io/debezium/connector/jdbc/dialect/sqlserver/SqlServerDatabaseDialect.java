@@ -5,11 +5,15 @@
  */
 package io.debezium.connector.jdbc.dialect.sqlserver;
 
+import java.util.Collections;
 import java.util.Optional;
+import java.util.Set;
 
+import org.apache.kafka.connect.data.Schema;
 import org.hibernate.SessionFactory;
 import org.hibernate.dialect.Dialect;
 import org.hibernate.dialect.SQLServerDialect;
+import org.hibernate.exception.LockAcquisitionException;
 
 import io.debezium.connector.jdbc.JdbcSinkConnectorConfig;
 import io.debezium.connector.jdbc.JdbcSinkRecord;
@@ -19,6 +23,8 @@ import io.debezium.connector.jdbc.dialect.GeneralDatabaseDialect;
 import io.debezium.connector.jdbc.dialect.SqlStatementBuilder;
 import io.debezium.connector.jdbc.dialect.sqlserver.connect.ConnectTimeType;
 import io.debezium.connector.jdbc.relational.TableDescriptor;
+import io.debezium.connector.jdbc.type.JdbcType;
+import io.debezium.sink.column.ColumnDescriptor;
 
 /**
  * A {@link DatabaseDialect} implementation for SQL Server.
@@ -93,6 +99,11 @@ public class SqlServerDatabaseDialect extends GeneralDatabaseDialect {
         registerType(XmlType.INSTANCE);
         registerType(ZonedTimeType.INSTANCE);
         registerType(ConnectTimeType.INSTANCE);
+        registerType(StructuredTimeType.INSTANCE);
+        registerType(StructuredTimestampType.INSTANCE);
+        registerType(StructuredZonedTimeType.INSTANCE);
+        registerType(ZonedTimestampType.INSTANCE);
+        registerType(StructuredZonedTimestampType.INSTANCE);
         registerType(GeometryType.INSTANCE);
     }
 
@@ -124,6 +135,18 @@ public class SqlServerDatabaseDialect extends GeneralDatabaseDialect {
     @Override
     public String getTimestampNegativeInfinityValue() {
         return "0001-01-01T00:00:00+00:00";
+    }
+
+    @Override
+    public String getQueryBindingWithValueCast(ColumnDescriptor column, Schema schema, JdbcType type) {
+        if (column.isPrimaryKey() && schema.type() == Schema.Type.STRING) {
+            final String typeName = column.getTypeName().toLowerCase();
+
+            if ("varchar".equals(typeName)) {
+                return "cast(? as varchar(8000))";
+            }
+        }
+        return super.getQueryBindingWithValueCast(column, schema, type);
     }
 
     @Override
@@ -162,6 +185,15 @@ public class SqlServerDatabaseDialect extends GeneralDatabaseDialect {
     @Override
     public String getByteArrayFormat() {
         return "CONVERT(VARBINARY, '0x%s')";
+    }
+
+    @Override
+    public Set<Class<? extends Exception>> getCommunicationExceptions() {
+        // SQL Server reports a deadlock victim (error 1205) as a LockAcquisitionException; the transaction
+        // was rolled back and can safely be retried within the configured flush retries.
+        final Set<Class<? extends Exception>> exceptions = super.getCommunicationExceptions();
+        exceptions.add(LockAcquisitionException.class);
+        return Collections.unmodifiableSet(exceptions);
     }
 
 }

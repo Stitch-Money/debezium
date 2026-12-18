@@ -35,6 +35,7 @@ import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.junit.SkipWhenDatabaseVersion;
 import io.debezium.storage.jdbc.history.JdbcSchemaHistory;
+import io.debezium.testing.testcontainers.ImageNames;
 import io.debezium.util.Testing;
 
 /**
@@ -50,7 +51,7 @@ public class JdbcOffsetBackingStoreIT extends AbstractAsyncEngineConnectorTest {
     private static final String PRIVILEGED_PASSWORD = "mysqlpassword";
     private static final String ROOT_PASSWORD = "debezium";
     private static final String DBNAME = "inventory";
-    private static final String IMAGE = "quay.io/debezium/example-mysql";
+    private static final String IMAGE = ImageNames.MYSQL_EXAMPLE_IMAGE;
     private static final Integer PORT = 3306;
     private static final String TOPIC_PREFIX = "test";
     private static final String TABLE_NAME = "schematest";
@@ -186,11 +187,11 @@ public class JdbcOffsetBackingStoreIT extends AbstractAsyncEngineConnectorTest {
 
     @Test
     public void shouldStartCorrectlyWithDeprecatedJdbcOffsetStorage() throws InterruptedException, IOException {
-        String masterPort = System.getProperty("database.port", "3306");
+        String primaryPort = System.getProperty("database.port", "3306");
         String replicaPort = System.getProperty("database.replica.port", "3306");
-        boolean replicaIsMaster = masterPort.equals(replicaPort);
-        if (!replicaIsMaster) {
-            // Give time for the replica to catch up to the master ...
+        boolean replicaIsPrimary = primaryPort.equals(replicaPort);
+        if (!replicaIsPrimary) {
+            // Give time for the replica to catch up to the primary ...
             Thread.sleep(5000L);
         }
 
@@ -198,7 +199,7 @@ public class JdbcOffsetBackingStoreIT extends AbstractAsyncEngineConnectorTest {
         String jdbcUrl = String.format("jdbc:sqlite:%s", dbFile.getAbsolutePath());
 
         // Use the DB configuration to define the connector's configuration to use the "replica"
-        // which may be the same as the "master" ...
+        // which may be the same as the "primary" ...
         Configuration config = deprecatedConfig(jdbcUrl).build();
 
         // Start the connector ...
@@ -211,11 +212,11 @@ public class JdbcOffsetBackingStoreIT extends AbstractAsyncEngineConnectorTest {
 
     @Test
     public void shouldStartCorrectlyWithJdbcOffsetStorage() throws InterruptedException, IOException {
-        String masterPort = System.getProperty("database.port", "3306");
+        String primaryPort = System.getProperty("database.port", "3306");
         String replicaPort = System.getProperty("database.replica.port", "3306");
-        boolean replicaIsMaster = masterPort.equals(replicaPort);
-        if (!replicaIsMaster) {
-            // Give time for the replica to catch up to the master ...
+        boolean replicaIsPrimary = primaryPort.equals(replicaPort);
+        if (!replicaIsPrimary) {
+            // Give time for the replica to catch up to the primary ...
             Thread.sleep(5000L);
         }
 
@@ -223,7 +224,7 @@ public class JdbcOffsetBackingStoreIT extends AbstractAsyncEngineConnectorTest {
         String jdbcUrl = String.format("jdbc:sqlite:%s", dbFile.getAbsolutePath());
 
         // Use the DB configuration to define the connector's configuration to use the "replica"
-        // which may be the same as the "master" ...
+        // which may be the same as the "primary" ...
         Configuration config = config(jdbcUrl).build();
 
         // Start the connector ...

@@ -35,7 +35,6 @@ import org.slf4j.LoggerFactory;
 import io.debezium.doc.FixFor;
 import io.debezium.document.Document;
 import io.debezium.document.DocumentReader;
-import io.debezium.embedded.KafkaConnectUtil;
 import io.debezium.engine.ChangeEvent;
 import io.debezium.engine.DebeziumEngine;
 import io.debezium.engine.DebeziumEngine.CompletionCallback;
@@ -47,6 +46,7 @@ import io.debezium.engine.format.SimpleString;
 import io.debezium.junit.EqualityCheck;
 import io.debezium.junit.SkipWhenKafkaVersion;
 import io.debezium.junit.SkipWhenKafkaVersion.KafkaVersion;
+import io.debezium.storage.kafka.offset.KafkaOffsetStoreConverter;
 import io.debezium.util.LoggingContext;
 import io.debezium.util.Testing;
 
@@ -132,11 +132,14 @@ public class DebeziumEngineIT {
         props.setProperty("offset.flush.interval.ms", "0");
         props.setProperty("converter.schema.registry.url",
                 "http://localhost:" + TestHelper.defaultJdbcConfig().getPort());
+        // The schema registry client retries connection errors with a jittered backoff of up to ~7 s by default,
+        // which can exceed the time this test waits for the expected serialization error
+        props.setProperty("converter.max.retries", "0");
 
         CountDownLatch allLatch = new CountDownLatch(1);
 
         final ExecutorService executor = Executors.newFixedThreadPool(1);
-        DebeziumEngine<ChangeEvent<byte[], byte[]>> engine = DebeziumEngine.create(Avro.class).using(props)
+        final DebeziumEngine<ChangeEvent<byte[], byte[]>> engine = DebeziumEngine.create(Avro.class).using(props)
                 .notifying((records, committer) -> {
                     Assertions.fail("Should not be invoked due to serialization error");
                 })
@@ -145,18 +148,28 @@ public class DebeziumEngineIT {
                     @Override
                     public void handle(boolean success, String message, Throwable error) {
                         assertThat(success).isFalse();
-                        assertThat(message).contains("Failed to serialize Avro data from topic test_server.engine.test");
+                        assertThat(message).contains("Avro data").contains("topic test_server.engine.test");
                         allLatch.countDown();
                     }
                 })
                 .build();
 
-        executor.execute(() -> {
-            LoggingContext.forConnector(getClass().getSimpleName(), "debezium-engine", "engine");
-            engine.run();
-        });
-        allLatch.await(5000, TimeUnit.MILLISECONDS);
-        assertThat(allLatch.getCount()).isEqualTo(0);
+        try {
+            executor.execute(() -> {
+                LoggingContext.forConnector(getClass().getSimpleName(), "debezium-engine", "engine");
+                engine.run();
+            });
+            allLatch.await(5000, TimeUnit.MILLISECONDS);
+            assertThat(allLatch.getCount()).isEqualTo(0);
+        }
+        finally {
+            // The engine stops itself before reporting the failure, but if the failure was not reported in time
+            // it is still running and holding the replication slot needed by the next test
+            if (allLatch.getCount() > 0) {
+                engine.close();
+            }
+            executor.shutdown();
+        }
     }
 
     @Test
@@ -253,7 +266,7 @@ public class DebeziumEngineIT {
     public static class TestOffsetStore extends FileOffsetBackingStore {
 
         public TestOffsetStore() {
-            super(KafkaConnectUtil.converterForOffsetStore());
+            super(KafkaOffsetStoreConverter.jsonConverter());
         }
 
         @Override

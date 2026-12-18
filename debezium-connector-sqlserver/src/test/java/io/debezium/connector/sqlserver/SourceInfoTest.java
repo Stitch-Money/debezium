@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.connector.SnapshotRecord;
+import io.debezium.doc.FixFor;
 import io.debezium.relational.TableId;
 import io.debezium.schema.SchemaFactory;
 
@@ -70,6 +71,15 @@ public class SourceInfoTest {
     }
 
     @Test
+    @FixFor("dbz#3284")
+    void commandIdIsPresent() {
+        source.setCommandId(6);
+
+        assertThat(source.getCommandId()).isEqualTo(6);
+        assertThat(source.struct().getInt32(SourceInfo.COMMAND_ID_KEY)).isEqualTo(6);
+    }
+
+    @Test
     void snapshotIsPresent() {
         assertThat(source.struct().getString(SourceInfo.SNAPSHOT_KEY)).isEqualTo("true");
     }
@@ -105,6 +115,7 @@ public class SourceInfoTest {
                 .field("change_lsn", Schema.OPTIONAL_STRING_SCHEMA)
                 .field("commit_lsn", Schema.OPTIONAL_STRING_SCHEMA)
                 .field("event_serial_no", Schema.OPTIONAL_INT64_SCHEMA)
+                .field("command_id", Schema.OPTIONAL_INT32_SCHEMA)
                 .build();
 
         assertThat(source.struct().schema()).isEqualTo(schema);

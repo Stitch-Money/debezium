@@ -6,44 +6,46 @@
 package io.debezium.engine.source;
 
 import java.util.Map;
-
-import org.apache.kafka.common.metrics.PluginMetrics;
-import org.apache.kafka.connect.source.SourceTaskContext;
-import org.apache.kafka.connect.storage.OffsetStorageReader;
-import org.apache.kafka.connect.storage.OffsetStorageWriter;
+import java.util.concurrent.locks.Lock;
 
 import io.debezium.embedded.Transformations;
 import io.debezium.engine.spi.OffsetCommitPolicy;
+import io.debezium.spi.storage.OffsetStorageReader;
+import io.debezium.spi.storage.OffsetStorageWriter;
 
 /**
  * Implementation of {@link DebeziumSourceTaskContext} which holds references to objects which spans whole task life-cycle.
- * At the same time implements also Kafka Connect {@link SourceTaskContext} as current implementation of
- * {@link DebeziumSourceTask} only wraps Kafka Connect {@link org.apache.kafka.connect.source.SourceTask}.
  *
  * @author vjuranek
  */
-public class EngineSourceTaskContext implements DebeziumSourceTaskContext, SourceTaskContext {
+public class EngineSourceTaskContext implements DebeziumSourceTaskContext {
 
     private final Map<String, String> config;
     private final OffsetStorageReader offsetReader;
     private final OffsetStorageWriter offsetWriter;
+    private final Lock offsetCommitLock;
     private final OffsetCommitPolicy offsetCommitPolicy;
     private final io.debezium.util.Clock clock;
     private final Transformations transformations;
+    private final EngineTaskId connectorTaskId;
 
     public EngineSourceTaskContext(
                                    final Map<String, String> config,
                                    final OffsetStorageReader offsetReader,
                                    final OffsetStorageWriter offsetWriter,
+                                   final Lock offsetCommitLock,
                                    final OffsetCommitPolicy offsetCommitPolicy,
                                    final io.debezium.util.Clock clock,
-                                   final Transformations transformations) {
+                                   final Transformations transformations,
+                                   final EngineTaskId connectorTaskId) {
         this.config = config;
         this.offsetReader = offsetReader;
         this.offsetWriter = offsetWriter;
+        this.offsetCommitLock = offsetCommitLock;
         this.offsetCommitPolicy = offsetCommitPolicy;
         this.clock = clock;
         this.transformations = transformations;
+        this.connectorTaskId = connectorTaskId;
     }
 
     @Override
@@ -62,6 +64,11 @@ public class EngineSourceTaskContext implements DebeziumSourceTaskContext, Sourc
     }
 
     @Override
+    public Lock offsetCommitLock() {
+        return offsetCommitLock;
+    }
+
+    @Override
     public OffsetCommitPolicy offsetCommitPolicy() {
         return offsetCommitPolicy;
     }
@@ -77,14 +84,7 @@ public class EngineSourceTaskContext implements DebeziumSourceTaskContext, Sourc
     }
 
     @Override
-    public Map<String, String> configs() {
-        // we don't support config changes on the fly yet
-        return null;
-    }
-
-    @Override
-    public PluginMetrics pluginMetrics() {
-        // we don't support metrics yet
-        return null;
+    public EngineTaskId connectorTaskId() {
+        return connectorTaskId;
     }
 }

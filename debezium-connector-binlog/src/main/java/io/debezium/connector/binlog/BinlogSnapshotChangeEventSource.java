@@ -41,6 +41,7 @@ import io.debezium.DebeziumException;
 import io.debezium.connector.SnapshotRecord;
 import io.debezium.connector.binlog.jdbc.BinlogConnectorConnection;
 import io.debezium.connector.binlog.jdbc.BinlogConnectorConnection.DatabaseLocales;
+import io.debezium.connector.binlog.jdbc.BinlogSystemVariables;
 import io.debezium.connector.binlog.metrics.BinlogSnapshotChangeEventSourceMetrics;
 import io.debezium.data.Envelope;
 import io.debezium.function.BlockingConsumer;
@@ -55,6 +56,7 @@ import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.RelationalTableFilters;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.relational.history.SchemaHistory;
 import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
@@ -71,7 +73,7 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         extends RelationalSnapshotChangeEventSource<P, O> {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(BinlogSnapshotChangeEventSource.class);
-    private static final Logger ROW_ESTIMATE_LOGGER = LoggerFactory.getLogger(BinlogSnapshotChangeEventSource.class.getName() + ".RowEstimate");
+    private static final Logger ROW_ESTIMATE_LOGGER = LoggerFactory.getLogger(LOGGER.getName() + ".RowEstimate");
     private static final Duration LOCK_HEARTBEAT_INTERVAL = Duration.ofSeconds(30);
 
     private final BinlogConnectorConfig connectorConfig;
@@ -314,6 +316,8 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         if (!snapshottingTask.isOnDemand()) {
             // Record default charset
             addSchemaEvent(snapshotContext, "", connection.setStatementFor(connection.readCharsetSystemVariables()));
+            // Set sql_mode directly so DDL parser knows whether ANSI_QUOTES is active
+            databaseSchema.setSystemVariables(BinlogSystemVariables.BinlogScope.GLOBAL, connection.readSqlModeSystemVariable());
         }
 
         for (TableId tableId : capturedSchemaTables) {
@@ -362,6 +366,15 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         finally {
             if (executorService != null) {
                 executorService.shutdownNow();
+            }
+        }
+
+        if (connectorConfig.isBinlogMetadataBasedSchema()) {
+            for (TableId tableId : snapshotContext.capturedTables) {
+                final Table table = databaseSchema.tableFor(tableId);
+                if (table != null) {
+                    databaseSchema.validateBinlogMetadataKey(table);
+                }
             }
         }
     }
@@ -608,30 +621,53 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
     }
 
     @Override
+    protected void completed(SnapshotContext<P, O> snapshotContext) {
+        super.completed(snapshotContext);
+        releaseSnapshotState(snapshotContext);
+    }
+
+    // the bean registry keeps the context for the connector's lifetime
+    private void releaseSnapshotState(SnapshotContext<P, O> snapshotContext) {
+        final RelationalSnapshotContext<P, O> ctx = (RelationalSnapshotContext<P, O>) snapshotContext;
+        ctx.tables.clear();
+        ctx.capturedTables = Set.of();
+        ctx.capturedSchemaTables = Set.of();
+    }
+
+    @Override
     protected void createSchemaChangeEventsForTables(ChangeEventSourceContext sourceContext,
                                                      RelationalSnapshotContext<P, O> snapshotContext,
                                                      SnapshottingTask snapshottingTask)
             throws Exception {
         tryStartingSnapshot(snapshotContext);
 
-        for (final SchemaChangeEvent event : schemaEvents) {
-            if (!sourceContext.isRunning()) {
-                throw new InterruptedException("Interrupted while processing event " + event);
-            }
+        final SchemaHistory schemaHistory = databaseSchema.getSchemaHistory();
+        schemaHistory.startBuffering();
+        try {
+            for (final SchemaChangeEvent event : schemaEvents) {
+                if (!sourceContext.isRunning()) {
+                    throw new InterruptedException("Interrupted while processing event " + event);
+                }
 
-            if (databaseSchema.skipSchemaChangeEvent(event)) {
-                continue;
-            }
+                if (databaseSchema.skipSchemaChangeEvent(event)) {
+                    continue;
+                }
 
-            LOGGER.debug("Processing schema event {}", event);
+                LOGGER.debug("Processing schema event {}", event);
 
-            final TableId tableId = event.getTables().isEmpty() ? null : event.getTables().iterator().next().id();
-            if (snapshottingTask.isOnDemand() && !snapshotContext.capturedTables.contains(tableId)) {
-                LOGGER.debug("Event {} will be skipped since it's not related to blocking snapshot captured table {}", event, snapshotContext.capturedTables);
-                continue;
+                final TableId tableId = event.getTables().isEmpty() ? null : event.getTables().iterator().next().id();
+                if (snapshottingTask.isOnDemand() && !snapshotContext.capturedTables.contains(tableId)) {
+                    LOGGER.debug("Event {} will be skipped since it's not related to blocking snapshot captured table {}", event, snapshotContext.capturedTables);
+                    continue;
+                }
+                snapshotContext.offset.event(tableId, getClock().currentTime());
+                dispatcher.dispatchSchemaChangeEvent(snapshotContext.partition, snapshotContext.offset, tableId, (receiver) -> receiver.schemaChangeEvent(event));
             }
-            snapshotContext.offset.event(tableId, getClock().currentTime());
-            dispatcher.dispatchSchemaChangeEvent(snapshotContext.partition, snapshotContext.offset, tableId, (receiver) -> receiver.schemaChangeEvent(event));
+        }
+        finally {
+            schemaHistory.stopBuffering();
+            // the source outlives the snapshot
+            schemaEvents.clear();
         }
 
         // Make schema available for snapshot source
@@ -666,6 +702,13 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
         lastEventProcessor.accept(Function.identity());
 
         super.aborted(snapshotContext);
+        releaseSnapshotState(snapshotContext);
+    }
+
+    @Override
+    public void close() {
+        stopLockHeartbeat();
+        super.close();
     }
 
     private void startLockHeartbeat() {
@@ -704,4 +747,5 @@ public abstract class BinlogSnapshotChangeEventSource<P extends BinlogPartition,
             lockKeepAliveExecutor = null;
         }
     }
+
 }

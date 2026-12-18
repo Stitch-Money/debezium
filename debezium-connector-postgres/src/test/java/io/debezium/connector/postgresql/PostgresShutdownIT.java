@@ -31,6 +31,7 @@ import io.debezium.embedded.async.AsyncEmbeddedEngine;
 import io.debezium.heartbeat.DatabaseHeartbeatImpl;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.jdbc.JdbcConfiguration;
+import io.debezium.testing.testcontainers.ImageNames;
 import io.debezium.testing.testcontainers.util.ContainerImageVersions;
 
 /**
@@ -45,7 +46,7 @@ public class PostgresShutdownIT extends AbstractAsyncEngineConnectorTest {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(PostgresShutdownIT.class);
 
-    private static final String POSTGRES_IMAGE = ContainerImageVersions.getStableImage("quay.io/debezium/example-postgres");
+    private static final String POSTGRES_IMAGE = ContainerImageVersions.getStableImage(ImageNames.POSTGRES_EXAMPLE_IMAGE);
 
     private static final String INSERT_STMT = "INSERT INTO s1.a (aa) VALUES (1);" +
             "INSERT INTO s2.a (aa) VALUES (1);";
@@ -134,8 +135,12 @@ public class PostgresShutdownIT extends AbstractAsyncEngineConnectorTest {
                         postgresConnection.singleResultMapper(rs -> rs.getString("ts"), "Could not fetch keepalive info")));
 
         logger.info("Execute Postgres shutdown...");
+        // Query PostgreSQL for its data directory to avoid hardcoding version-specific paths
+        String dataDirectory = postgresConnection.queryAndMap(
+                "SHOW data_directory;",
+                postgresConnection.singleResultMapper(rs -> rs.getString(1), "Could not fetch data directory"));
         Container.ExecResult result = postgresContainer
-                .execInContainer("su", "-", "postgres", "-c", "/usr/lib/postgresql/*/bin/pg_ctl -m fast -D /var/lib/postgresql/data stop");
+                .execInContainer("su", "-", "postgres", "-c", "/usr/lib/postgresql/*/bin/pg_ctl -m fast -D " + dataDirectory + " stop");
         logger.info(result.toString());
 
         logger.info("Waiting for Postgres to shut down...");

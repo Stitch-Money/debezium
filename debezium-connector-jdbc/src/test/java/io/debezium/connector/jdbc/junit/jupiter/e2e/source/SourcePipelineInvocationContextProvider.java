@@ -39,7 +39,6 @@ import org.testcontainers.containers.JdbcDatabaseContainer;
 import org.testcontainers.containers.MSSQLServerContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.containers.Network;
-import org.testcontainers.containers.OracleContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.lifecycle.Startable;
 import org.testcontainers.lifecycle.Startables;
@@ -47,6 +46,7 @@ import org.testcontainers.utility.DockerImageName;
 
 import io.debezium.connector.jdbc.junit.PostgresExtensionUtils;
 import io.debezium.connector.jdbc.junit.TestHelper;
+import io.debezium.connector.jdbc.junit.jupiter.JdbcOracleContainer;
 import io.debezium.connector.jdbc.junit.jupiter.WithPostgresExtension;
 import io.debezium.connector.jdbc.junit.jupiter.e2e.ForSource;
 import io.debezium.connector.jdbc.junit.jupiter.e2e.ForSourceNoMatrix;
@@ -58,6 +58,7 @@ import io.debezium.connector.jdbc.junit.jupiter.e2e.WithTemporalPrecisionMode;
 import io.debezium.connector.jdbc.util.RandomTableNameGenerator;
 import io.debezium.jdbc.TemporalPrecisionMode;
 import io.debezium.testing.testcontainers.DebeziumContainer;
+import io.debezium.testing.testcontainers.ImageNames;
 import io.strimzi.test.container.StrimziKafkaCluster;
 
 /**
@@ -73,20 +74,16 @@ public class SourcePipelineInvocationContextProvider implements BeforeAllCallbac
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SourcePipelineInvocationContextProvider.class);
 
-    private static final String MYSQL_IMAGE_NAME = "container-registry.oracle.com/mysql/community-server:9.0";
+    private static final String MYSQL_IMAGE_NAME = ImageNames.MYSQL_9_IMAGE;
     private static final String MYSQL_USERNAME = "mysqluser";
     private static final String MYSQL_PASSWORD = "debezium";
 
-    private static final String POSTGRES_IMAGE_NAME = "quay.io/debezium/example-postgres";
+    private static final String POSTGRES_IMAGE_NAME = ImageNames.POSTGRES_EXAMPLE_IMAGE;
     private static final String POSTGRES_USERNAME = "postgres";
     private static final String POSTGRES_PASSWORD = "postgres";
 
-    private static final String SQLSERVER_IMAGE_NAME = "mcr.microsoft.com/mssql/server:2022-latest";
+    private static final String SQLSERVER_IMAGE_NAME = ImageNames.SQLSERVER_2022_IMAGE;
     private static final String SQLSERVER_PASSWORD = "Debezium1!";
-
-    private static final String ORACLE_IMAGE_NAME = "quay.io/rh_integration/dbz-oracle:19.3.0";
-    private static final String ORACLE_USERNAME = "debezium";
-    private static final String ORACLE_PASSWORD = "dbz";
 
     private static final Network network = Network.SHARED;
 
@@ -235,6 +232,11 @@ public class SourcePipelineInvocationContextProvider implements BeforeAllCallbac
                     // MySQL explicitly prohibits the use of adaptive so we only allow the other two in the matrix.
                     continue;
                 }
+                if (TemporalPrecisionMode.STRUCTURED == temporalPrecisionMode && includeList.length == 0) {
+                    // Structured temporal mode requires source-side support in the source connector runtime used by
+                    // the e2e pipeline. Keep existing temporal matrices on legacy modes unless a test opts in.
+                    continue;
+                }
                 if (includeList.length > 0 && Arrays.stream(includeList).noneMatch(p -> p == temporalPrecisionMode)) {
                     continue;
                 }
@@ -365,7 +367,6 @@ public class SourcePipelineInvocationContextProvider implements BeforeAllCallbac
     private DebeziumContainer getKafkaConnectContainer(StrimziKafkaCluster kafkaCluster) {
         return DebeziumContainer.nightly()
                 .withKafka(kafkaCluster)
-                .withNetwork(network)
                 .withNetworkAliases("connect")
                 .dependsOn(kafkaCluster);
     }
@@ -418,12 +419,8 @@ public class SourcePipelineInvocationContextProvider implements BeforeAllCallbac
                 containers.put(sourceType, container);
             }
             else if (SourceType.ORACLE.equals(sourceType)) {
-                final JdbcDatabaseContainer<?> container = new OracleContainer(
-                        DockerImageName.parse(ORACLE_IMAGE_NAME).asCompatibleSubstituteFor("gvenzl/oracle-xe"))
+                final JdbcDatabaseContainer<?> container = new JdbcOracleContainer(true)
                         .withNetwork(network)
-                        .withUsername(ORACLE_USERNAME)
-                        .withPassword(ORACLE_PASSWORD)
-                        .withDatabaseName("ORCLPDB1")
                         .withNetworkAliases(sourceType.getValue())
                         .withEnv("TZ", TestHelper.getSourceTimeZone());
                 containers.put(sourceType, container);
@@ -447,8 +444,7 @@ public class SourcePipelineInvocationContextProvider implements BeforeAllCallbac
     private List<SourceType> getSourcesToStart() {
         final String sourceConnectors = System.getProperty("source.connectors");
         if (sourceConnectors == null || sourceConnectors.isEmpty()) {
-            // By default, the ORACLE source connector is not tested.
-            return List.of(SourceType.MYSQL, SourceType.POSTGRES, SourceType.SQLSERVER);
+            return List.of(SourceType.MYSQL, SourceType.POSTGRES, SourceType.SQLSERVER, SourceType.ORACLE);
         }
         else {
             if (sourceConnectors.equalsIgnoreCase("all")) {

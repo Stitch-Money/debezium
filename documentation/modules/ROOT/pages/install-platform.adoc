@@ -1,0 +1,31 @@
+[id="installing-debezium-platform"]
+= Installing the {prodname} Management Platform
+
+:toc:
+:toc-placement: macro
+:sectanchors:
+:linkattrs:
+:icons: font
+
+toc::[]
+
+ifdef::community[]
+[NOTE]
+====
+This project is currently in an incubating state.
+The exact semantics, configuration options, and so forth are subject to change, based on the feedback that we receive.
+====
+endif::community[]
+
+== Overview
+
+The {prodname} Management Platform provides a web UI (Stage) and backend orchestration service (Conductor) to deploy and manage {prodname} pipelines on Kubernetes using {prodname} Server.
+
+== Installation
+
+include::{partialsdir}/modules/platform/proc-installing-debezium-platform.adoc[]
+
+== Next Steps
+
+After installing the platform, access the Stage UI at your configured `domain.name` to create connections, sources, destinations, and pipelines.
+For the full Helm chart configuration reference, monitoring, alerting, and usage guides, see the xref:operations/debezium-platform.adoc[{prodname} Management Platform Documentation].

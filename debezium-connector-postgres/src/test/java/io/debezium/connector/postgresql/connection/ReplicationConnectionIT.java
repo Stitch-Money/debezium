@@ -12,11 +12,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -35,6 +37,7 @@ import org.slf4j.LoggerFactory;
 import io.debezium.DebeziumException;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.TestHelper;
+import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.junit.SkipWhenDecoderPluginNameIs;
 import io.debezium.connector.postgresql.junit.SkipWhenDecoderPluginNameIsNot;
 import io.debezium.doc.FixFor;
@@ -42,6 +45,8 @@ import io.debezium.jdbc.JdbcConnection.ResultSetMapper;
 import io.debezium.junit.logging.LogInterceptor;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
+
+import ch.qos.logback.classic.Level;
 
 /**
  * Integration test for {@link ReplicationConnection}
@@ -118,6 +123,26 @@ public class ReplicationConnectionIT {
                 }
             }
         });
+    }
+
+    @Test
+    @FixFor("debezium/dbz#1683")
+    void shouldNotLogTooManyUnknownTypeResolutionsOnStartup() throws Exception {
+        TestHelper.create().dropReplicationSlot("test1");
+        LogInterceptor interceptor = new LogInterceptor(TypeRegistry.class);
+        interceptor.setLoggerLevel(TypeRegistry.class, Level.TRACE);
+
+        try (ReplicationConnection conn1 = TestHelper.createForReplication("test1", true)) {
+            conn1.startStreaming(new WalPositionLocator());
+            List<String> matched = interceptor.getLogEntriesThatContainsMessage("Type OID")
+                    .stream().filter(msg -> msg.contains("not cached, attempting to lookup from database")).toList();
+
+            // At v18, PostgreSQL defines roughly 300 array types by default.
+            // Resolving most of them via individual database lookups would be a performance concern.
+            // Since DBZ-1683 caused such behavior, we set the threshold to 300.
+            assertThat(matched.size())
+                    .isLessThan(300);
+        }
     }
 
     @Test
@@ -308,6 +333,60 @@ public class ReplicationConnectionIT {
     }
 
     @Test
+    @FixFor("debezium/dbz#1489")
+    void shouldNotMoveFlushLsnBackwardsWhenFlushingOlderLsn() throws Exception {
+        TestHelper.create().dropReplicationSlot("test");
+
+        try (PostgresConnection connection = TestHelper.create();
+                ReplicationConnection replConnection = TestHelper.createForReplication("test", true)) {
+
+            ReplicationStream stream = replConnection.startStreaming(new WalPositionLocator());
+
+            TestHelper.execute("INSERT INTO table_with_pk (b, c) VALUES('Test1', now()), ('Test2', now());");
+
+            final List<Lsn> receivedLsns = new ArrayList<>();
+            Awaitility.await()
+                    .atMost(TestHelper.waitTimeForRecords() * 2L, TimeUnit.SECONDS)
+                    .pollInterval(Duration.ofMillis(100))
+                    .until(() -> {
+                        stream.readPending(msg -> {
+                            Lsn lsn = stream.lastReceivedLsn();
+                            if (lsn != null && (receivedLsns.isEmpty() || !receivedLsns.get(receivedLsns.size() - 1).equals(lsn))) {
+                                receivedLsns.add(lsn);
+                            }
+                        });
+                        return receivedLsns.size() >= 2;
+                    });
+
+            final Lsn olderLsn = receivedLsns.get(0);
+            final Lsn newerLsn = receivedLsns.get(receivedLsns.size() - 1);
+            assertThat(newerLsn).isGreaterThan(olderLsn);
+
+            stream.flushLsn(newerLsn);
+            final Lsn flushAfterNewer = Awaitility.await()
+                    .atMost(TestHelper.waitTimeForRecords(), TimeUnit.SECONDS)
+                    .pollInterval(Duration.ofMillis(100))
+                    .until(() -> getFlushLsnFromStatReplication(connection), Objects::nonNull);
+            assertThat(flushAfterNewer).isGreaterThanOrEqualTo(newerLsn);
+
+            stream.flushLsn(olderLsn);
+
+            final Lsn flushAfterOlder = Awaitility.await()
+                    .atMost(TestHelper.waitTimeForRecords(), TimeUnit.SECONDS)
+                    .pollInterval(Duration.ofMillis(100))
+                    .until(() -> getFlushLsnFromStatReplication(connection), lsn -> lsn != null);
+
+            if (flushAfterOlder.compareTo(newerLsn) < 0) {
+                fail(String.format("debezium/dbz#1489: flush_lsn moved BACKWARDS from %s to %s (-%d bytes)",
+                        newerLsn, flushAfterOlder, newerLsn.asLong() - flushAfterOlder.asLong()));
+            }
+
+            assertThat(flushAfterOlder).isGreaterThanOrEqualTo(newerLsn);
+            stream.close();
+        }
+    }
+
+    @Test
     void shouldResumeFromLastReceivedLSN() throws Exception {
         TestHelper.create().dropReplicationSlot("test");
         String slotName = "test";
@@ -456,6 +535,47 @@ public class ReplicationConnectionIT {
         }
     }
 
+    @Test
+    @FixFor("debezium/dbz#2430")
+    void shouldFailFastWhenReplicationSlotIsInvalidated() throws Exception {
+        final String slotName = "invalidated_slot";
+        try (PostgresConnection conn = TestHelper.create()) {
+            // max_slot_wal_keep_size and wal_status exist from PostgreSQL 13
+            assumeTrue(conn.connection().getMetaData().getDatabaseMajorVersion() >= 13);
+            conn.dropReplicationSlot(slotName);
+        }
+
+        startInsertStop(slotName, null); // creates the slot and leaves it inactive
+
+        try (PostgresConnection conn = TestHelper.create()) {
+            conn.execute("ALTER SYSTEM SET max_slot_wal_keep_size = 0", "SELECT pg_reload_conf()");
+
+            // push WAL past the slot's restart_lsn so the checkpoint can remove it
+            Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofSeconds(1)).until(() -> {
+                conn.execute("INSERT INTO table_with_pk (b, c) VALUES ('x', now())", "SELECT pg_switch_wal()", "CHECKPOINT");
+                return conn.queryAndMap("SELECT wal_status FROM pg_replication_slots WHERE slot_name = '" + slotName + "'",
+                        rs -> rs.next() && "lost".equals(rs.getString(1)));
+            });
+            conn.execute("ALTER SYSTEM RESET max_slot_wal_keep_size", "SELECT pg_reload_conf()");
+
+            final var interceptor = new LogInterceptor(PostgresReplicationConnection.class);
+            try (ReplicationConnection connection = TestHelper.createForReplication(slotName, false)) {
+                final var e = assertThrows(DebeziumException.class, () -> connection.startStreaming(new WalPositionLocator()));
+                assertThat(e.getMessage())
+                        .contains("invalidated");
+                // default max retries applies, so this proves the retry was skipped
+                assertFalse(interceptor.containsWarnMessage("and retrying, attempt number"));
+            }
+        }
+        finally {
+            try (PostgresConnection conn = TestHelper.create()) {
+                conn.execute("ALTER SYSTEM RESET max_slot_wal_keep_size", "SELECT pg_reload_conf()");
+                conn.execute("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE wal_status = 'lost' AND NOT active");
+                conn.dropReplicationSlot(slotName);
+            }
+        }
+    }
+
     private void flushLsn(ReplicationStream stream) {
         try {
             stream.flushLsn(stream.lastReceivedLsn());
@@ -558,5 +678,21 @@ public class ReplicationConnectionIT {
         // ...so we expect 8 messages for the above DML
         TestHelper.execute(statement);
         return 8;
+    }
+
+    private Lsn getFlushLsnFromStatReplication(PostgresConnection connection) throws SQLException {
+        final String lsnStr = connection.prepareQueryAndMap(
+                "SELECT flush_lsn FROM pg_stat_replication LIMIT 1",
+                statement -> {
+                    // No parameters needed
+                },
+                rs -> {
+                    if (rs.next()) {
+                        return rs.getString("flush_lsn");
+                    }
+                    return null;
+                });
+        connection.rollback();
+        return lsnStr != null ? Lsn.valueOf(lsnStr) : null;
     }
 }

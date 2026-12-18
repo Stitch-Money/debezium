@@ -63,7 +63,7 @@ public class SnapshotDatatypesIT extends AbstractOracleDatatypesTest {
         start(OracleConnector.class, config);
         assertConnectorIsRunning();
 
-        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
     }
 
     protected Builder connectorConfig() {
@@ -86,6 +86,8 @@ public class SnapshotDatatypesIT extends AbstractOracleDatatypesTest {
             case "timeTypesAsAdaptiveMicroseconds":
             case "timeTypesAsConnect":
             case "timeTypesAsIsoString":
+            case "timeTypesAsStructured":
+            case "timeTypeEdgesAsStructured":
                 return "debezium.type_time";
             case "clobTypes":
                 return "debezium.type_clob";

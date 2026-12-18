@@ -39,53 +39,97 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
     public static final Integer IN_CLAUSE_MAX_ELEMENTS = 1000;
 
     protected final OracleConnectorConfig connectorConfig;
-    protected final boolean useCteQuery;
 
     public AbstractLogMinerQueryBuilder(OracleConnectorConfig connectorConfig) {
         this.connectorConfig = connectorConfig;
-        this.useCteQuery = connectorConfig.isLogMiningUseCteQuery();
     }
 
     @Override
     public String getQuery() {
-        final String whereClause = getPredicates(false);
+        final String whereClause = getPredicates();
 
         final StringBuilder query = new StringBuilder(1024);
-        if (useCteQuery) {
-            final String cteWhereClause = getPredicates(true);
-            query.append("WITH relevant_xids AS (")
-                    .append("SELECT DISTINCT XID as RXID FROM V$LOGMNR_CONTENTS ")
-                    .append(!Strings.isNullOrBlank(cteWhereClause) ? "WHERE " + cteWhereClause : "")
-                    .append(") ");
-        }
-
-        query.append("SELECT ");
-
-        if (useCteQuery) {
-            // Preserves the join hash order based on LOGMNR_CONTENTS_VIEW and not the CTE
-            query.append("/*+ ORDERED USE_NL(R) */ ");
-        }
-
-        query.append("SCN, SQL_REDO, OPERATION_CODE, TIMESTAMP, XID, CSF, TABLE_NAME, SEG_OWNER, OPERATION, ")
-                .append("USERNAME, ROW_ID, ROLLBACK, RS_ID, STATUS, INFO, SSN, THREAD#, DATA_OBJ#, DATA_OBJV#, DATA_OBJD#, ")
-                .append("CLIENT_ID, START_SCN, COMMIT_SCN, START_TIMESTAMP, COMMIT_TIMESTAMP, SEQUENCE# ")
+        query.append("SELECT ")
+                .append(buildColumnList())
                 .append("FROM ")
                 .append(LOGMNR_CONTENTS_VIEW).append(" ");
-
-        if (useCteQuery) {
-            query.append("V JOIN relevant_xids R ON R.RXID = V.XID ");
-        }
 
         return query.append(!Strings.isNullOrEmpty(whereClause) ? "WHERE " + whereClause : "").toString();
     }
 
     /**
+     * Builds the comma-separated list of columns for the SELECT clause. Optional tracking columns
+     * are included only when their corresponding configuration flag is enabled. When a tracking flag
+     * is disabled, the column is omitted from the query entirely, reducing query bandwidth.
+     *
+     * <p><strong>IMPORTANT:</strong> The column ordering here is the single source of truth for the
+     * LogMiner query projection. {@link LogMinerColumnIndexes#fromConfig(io.debezium.connector.oracle.OracleConnectorConfig)}
+     * mirrors this ordering exactly to pre-compute the 1-based JDBC {@link java.sql.ResultSet} ordinal
+     * for every column. Any change to column order, addition, or removal here <em>must</em> be
+     * reflected in {@link LogMinerColumnIndexes} and its tests.
+     *
+     * @return the column list string, ending with a trailing space
+     */
+    private String buildColumnList() {
+        final List<String> columns = new ArrayList<>();
+
+        // NOTE: Mandatory columns (positions 1-21, always present), and should be placed before optional columns
+        columns.add("SCN");
+        columns.add(getSqlRedoColumn());
+        columns.add("OPERATION_CODE");
+        columns.add("TIMESTAMP");
+        columns.add("XID");
+        columns.add("CSF");
+        columns.add("TABLE_NAME");
+        columns.add("SEG_OWNER");
+        columns.add("OPERATION");
+        columns.add("ROW_ID");
+        columns.add("ROLLBACK");
+        columns.add("STATUS");
+        columns.add("INFO");
+        columns.add("SSN");
+        columns.add("THREAD#");
+        columns.add("DATA_OBJ#");
+        columns.add("DATA_OBJV#");
+        columns.add("DATA_OBJD#");
+        columns.add("START_SCN");
+        columns.add("COMMIT_SCN");
+        columns.add("SEQUENCE#");
+
+        // NOTE: Optional columns should be added here, order must match LogMinerColumnIndexes
+        if (connectorConfig.isLogMiningBufferTrackStartTimestamp()) {
+            columns.add("START_TIMESTAMP");
+        }
+        if (connectorConfig.isLogMiningBufferTrackCommitTimestamp()) {
+            columns.add("COMMIT_TIMESTAMP");
+        }
+        if (connectorConfig.isLogMiningBufferTrackRsId()) {
+            columns.add("RS_ID");
+        }
+        if (connectorConfig.isLogMiningBufferTrackUsername()) {
+            columns.add("USERNAME");
+        }
+        if (connectorConfig.isLogMiningBufferTrackClientId()) {
+            columns.add("CLIENT_ID");
+        }
+
+        return String.join(", ", columns) + " ";
+    }
+
+    /**
+     * @return the {@code SQL_REDO} column of the SELECT clause, which an implementation can blank for rows whose
+     *         redo SQL it never reads
+     */
+    protected String getSqlRedoColumn() {
+        return "SQL_REDO";
+    }
+
+    /**
      * Provides a way for various implementations to create their query predicate clauses.
      *
-     * @param isCteQuery whether the predicates should be built for the CTE query
      * @return a series of predicates.
      */
-    protected abstract String getPredicates(boolean isCteQuery);
+    protected abstract String getPredicates();
 
     /**
      * Get the multi-tenant predicate based on the configured pluggable database name.
@@ -94,7 +138,11 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
      */
     protected String getMultiTenantPredicate() {
         if (!Strings.isNullOrEmpty(connectorConfig.getPdbName())) {
-            return "SRC_CON_NAME = '" + connectorConfig.getPdbName() + "'";
+            String pdbName = connectorConfig.getPdbName();
+            if (pdbName.startsWith("\"") && pdbName.endsWith("\"") && pdbName.length() > 2) {
+                pdbName = pdbName.substring(1, pdbName.length() - 1);
+            }
+            return "SRC_CON_NAME = '" + pdbName + "'";
         }
         return EMPTY;
     }
@@ -111,7 +159,7 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
             //
             // Oracle always stores usernames as upper-case.
             // This predicate build applies upper-case to the provided value lists from the configuration.
-            return IncludeExcludeInClause.builder()
+            final String predicate = IncludeExcludeInClause.builder()
                     .withField("USERNAME")
                     .withFilterMode(LogMiningQueryFilterMode.IN)
                     .withDefaultIncludeValues(Collections.singletonList(UNKNOWN_USERNAME))
@@ -119,6 +167,10 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
                     .withExcludeValues(connectorConfig.getLogMiningUsernameExcludes())
                     .caseInsensitive()
                     .build();
+            if (!predicate.isEmpty() && !connectorConfig.getLogMiningUsernameExcludes().isEmpty()) {
+                return "(" + predicate + " OR USERNAME IS NULL)";
+            }
+            return predicate;
         }
         return EMPTY;
     }
@@ -132,13 +184,17 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
         if (!LogMiningQueryFilterMode.NONE.equals(connectorConfig.getLogMiningQueryFilterMode())) {
             // Only filter client ids when using IN and REGEX modes
             // Client id filters always use an IN-clause predicate
-            return IncludeExcludeInClause.builder()
+            final String predicate = IncludeExcludeInClause.builder()
                     .withField("CLIENT_ID")
                     .withFilterMode(LogMiningQueryFilterMode.IN)
                     .withIncludeValues(connectorConfig.getLogMiningClientIdIncludes())
                     .withExcludeValues(connectorConfig.getLogMiningClientIdExcludes())
                     .caseInsensitive()
                     .build();
+            if (!predicate.isEmpty() && !connectorConfig.getLogMiningClientIdExcludes().isEmpty()) {
+                return "(" + predicate + " OR CLIENT_ID IS NULL)";
+            }
+            return predicate;
         }
         return EMPTY;
     }
@@ -169,7 +225,7 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
             // Makes sure we get rows that have no TABLE_NAME or that have had an issue resolving the
             // table's object identifier due to a recent schema change causing a dictionary mismatch.
             predicate.append("(TABLE_NAME IS NULL OR ");
-            if (connectorConfig.getLogMiningStrategy() == OracleConnectorConfig.LogMiningStrategy.HYBRID) {
+            if (connectorConfig.getLogMiningStrategy().isDictionaryMismatchPossible()) {
                 predicate.append("TABLE_NAME LIKE '").append(UNKNOWN_TABLE_NAME_PREFIX).append("%' OR ");
             }
 
@@ -189,13 +245,13 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
                 }
             });
 
-            predicate.append(IncludeExcludeInClause.builder()
+            predicate.append(correlatedSubquery(IncludeExcludeInClause.builder()
                     .withField(fieldName)
                     .withFilterMode(queryFilterMode)
                     .withIncludeValues(includeTableList)
                     .withExcludeValues(excludeTableList)
                     .caseInsensitive()
-                    .build());
+                    .build()));
             predicate.append(")");
             return predicate.toString();
         }
@@ -206,7 +262,7 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
             // Makes sure we get rows that have no TABLE_NAME or that have had an issue resolving the
             // table's object identifier due to a recent schema change causing a dictionary mismatch.
             predicate.append("(TABLE_NAME IS NULL OR ");
-            if (connectorConfig.getLogMiningStrategy() == OracleConnectorConfig.LogMiningStrategy.HYBRID) {
+            if (connectorConfig.getLogMiningStrategy().isDictionaryMismatchPossible()) {
                 predicate.append("TABLE_NAME LIKE '").append(UNKNOWN_TABLE_NAME_PREFIX).append("%' OR ");
             }
 
@@ -268,7 +324,7 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
             final StringBuilder predicate = new StringBuilder();
             predicate.append("(").append(fieldName).append(" IS NULL OR ");
 
-            predicate.append(IncludeExcludeInClause.builder()
+            predicate.append(correlatedSubquery(IncludeExcludeInClause.builder()
                     .withField(fieldName)
                     .withFilterMode(queryFilterMode)
                     .withIncludeValues(includeSchemasList)
@@ -276,7 +332,7 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
                     .withExcludeValues(excludeSchemasList)
                     .withDefaultExcludeValues(getBuiltInExcludedSchemas())
                     .caseInsensitive()
-                    .build());
+                    .build()));
             predicate.append(")");
             return predicate.toString();
         }
@@ -317,6 +373,21 @@ public abstract class AbstractLogMinerQueryBuilder implements LogMinerQueryBuild
         else {
             throw new DebeziumException("An unsupported LogMiningQueryFilterMode detected: " + queryFilterMode);
         }
+    }
+
+    /**
+     * Wraps a predicate in a correlated {@code EXISTS (SELECT 1 FROM DUAL WHERE ...)} sub-query.
+     *
+     * V$LOGMNR_CONTENTS is a fixed table, so a predicate on its columns is evaluated once per row. Moving the
+     * predicate into a sub-query correlated on the referenced columns lets Oracle apply scalar sub-query caching,
+     * so that the case-insensitive in-clause comparison is evaluated once per distinct schema and table name
+     * rather than once per mined row, without changing which rows are matched.
+     *
+     * @param predicate the predicate to wrap, should not be {@code null} or empty
+     * @return the wrapped predicate
+     */
+    private static String correlatedSubquery(String predicate) {
+        return "EXISTS (SELECT 1 FROM DUAL WHERE " + predicate + ")";
     }
 
     private static Optional<TableId> getSignalDataCollectionId(OracleConnectorConfig connectorConfig) {

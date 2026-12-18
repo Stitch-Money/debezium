@@ -16,8 +16,10 @@ import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -31,6 +33,7 @@ import java.util.stream.Collectors;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
+import org.postgresql.replication.LogSequenceNumber;
 import org.postgresql.replication.PGReplicationStream;
 import org.postgresql.replication.fluent.logical.ChainedLogicalStreamBuilder;
 import org.postgresql.util.PSQLException;
@@ -39,11 +42,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.DebeziumException;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
+import io.debezium.connector.postgresql.PostgresErrorHandler;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.ReplicaIdentityMapper;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.spi.SlotCreationResult;
+import io.debezium.data.Envelope;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.jdbc.JdbcConnectionException;
@@ -83,8 +89,12 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     private final Properties streamParams;
 
     private Lsn defaultStartingPos;
+    private Lsn slotLatestFlushedLsn;
+    private Lsn serverWalEndLsn;
     private SlotCreationResult slotCreationInfo;
     private boolean hasInitedSlot;
+    private boolean hasCheckedOffsetAgainstSlot;
+    private boolean offsetSlotMismatchDetected;
 
     private final Optional<ReplicaIdentityMapper> replicaIdentityMapper;
 
@@ -236,9 +246,8 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                                 case DISABLED:
                                     throw new ConnectException("Publication autocreation is disabled, please create one and restart the connector.");
                                 case ALL_TABLES:
-                                    String createPublicationStmt = connectorConfig.isPublishViaPartitionRoot()
-                                            ? String.format("CREATE PUBLICATION %s FOR ALL TABLES WITH (publish_via_partition_root = true);", publicationName)
-                                            : String.format("CREATE PUBLICATION %s FOR ALL TABLES;", publicationName);
+                                    String createPublicationStmt = String.format("CREATE PUBLICATION %s FOR ALL TABLES%s;",
+                                            publicationName, buildWithClause());
                                     LOGGER.info("Creating Publication with statement '{}'", createPublicationStmt);
                                     // Publication doesn't exist, create it.
                                     if (!isOnlyRead) {
@@ -267,9 +276,8 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                                     }
                                     break;
                                 case NO_TABLES:
-                                    final String createPublicationWithNoTablesStmt = connectorConfig.isPublishViaPartitionRoot()
-                                            ? String.format("CREATE PUBLICATION %s WITH (publish_via_partition_root = true);", publicationName)
-                                            : String.format("CREATE PUBLICATION %s;", publicationName);
+                                    final String createPublicationWithNoTablesStmt = String.format("CREATE PUBLICATION %s%s;",
+                                            publicationName, buildWithClause());
                                     LOGGER.info("Creating publication with statement '{}'", createPublicationWithNoTablesStmt);
                                     try {
                                         executeWithTimeout(stmt, createPublicationWithNoTablesStmt);
@@ -457,6 +465,47 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         }
     }
 
+    private String buildPublishOptionValue() {
+        if (!connectorConfig.getConfig().hasKey(CommonConnectorConfig.SKIPPED_OPERATIONS)) {
+            return null;
+        }
+        Set<Envelope.Operation> skipped = connectorConfig.getSkippedOperations();
+        if (skipped.isEmpty()) {
+            return null;
+        }
+        List<String> ops = new ArrayList<>();
+        if (!skipped.contains(Envelope.Operation.CREATE)) {
+            ops.add("insert");
+        }
+        if (!skipped.contains(Envelope.Operation.UPDATE)) {
+            ops.add("update");
+        }
+        if (!skipped.contains(Envelope.Operation.DELETE)) {
+            ops.add("delete");
+        }
+        if (!skipped.contains(Envelope.Operation.TRUNCATE)) {
+            ops.add("truncate");
+        }
+        return String.join(",", ops);
+    }
+
+    private String buildWithClause() {
+        List<String> options = new ArrayList<>();
+        if (connectorConfig.isPublishViaPartitionRoot()) {
+            options.add("publish_via_partition_root = true");
+        }
+        String publishValue = buildPublishOptionValue();
+        if (publishValue != null) {
+            options.add(String.format("publish = '%s'", publishValue));
+        }
+        return options.isEmpty() ? "" : " WITH (" + String.join(", ", options) + ")";
+    }
+
+    private String buildAlterPublishClause() {
+        String publishValue = buildPublishOptionValue();
+        return publishValue != null ? String.format(" WITH (publish = '%s')", publishValue) : "";
+    }
+
     private void createOrUpdatePublicationModeFiltered(Statement stmt, boolean isUpdate) {
         String tableFilterString = null;
         String createOrUpdatePublicationStmt;
@@ -467,12 +516,12 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 throw new DebeziumException(String.format("No table filters found for filtered publication %s", publicationName));
             }
             if (isUpdate) {
-                createOrUpdatePublicationStmt = String.format("ALTER PUBLICATION %s SET TABLE %s;", publicationName, tableFilterString);
+                createOrUpdatePublicationStmt = String.format("ALTER PUBLICATION %s SET TABLE %s%s;",
+                        publicationName, tableFilterString, buildAlterPublishClause());
             }
             else {
-                createOrUpdatePublicationStmt = connectorConfig.isPublishViaPartitionRoot()
-                        ? String.format("CREATE PUBLICATION %s FOR TABLE %s WITH (publish_via_partition_root = true);", publicationName, tableFilterString)
-                        : String.format("CREATE PUBLICATION %s FOR TABLE %s;", publicationName, tableFilterString);
+                createOrUpdatePublicationStmt = String.format("CREATE PUBLICATION %s FOR TABLE %s%s;",
+                        publicationName, tableFilterString, buildWithClause());
             }
             LOGGER.info(isUpdate ? "Updating Publication with statement '{}'" : "Creating Publication with statement '{}'", createOrUpdatePublicationStmt);
             try {
@@ -596,6 +645,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 LOGGER.debug("received latest xlogpos '{}'", xlogpos);
                 return Lsn.valueOf(xlogpos);
             });
+            this.serverWalEndLsn = xlogStart;
 
             if (slotCreationInfo != null) {
                 this.defaultStartingPos = slotCreationInfo.startLsn();
@@ -606,6 +656,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
             }
             else {
                 Lsn latestFlushedLsn = slotInfo.latestFlushedLsn();
+                this.slotLatestFlushedLsn = latestFlushedLsn;
                 this.defaultStartingPos = latestFlushedLsn.compareTo(xlogStart) < 0 ? latestFlushedLsn : xlogStart;
                 if (LOGGER.isDebugEnabled()) {
                     LOGGER.debug("found previous flushed LSN '{}'", latestFlushedLsn);
@@ -677,6 +728,12 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         initConnection();
 
         connect();
+
+        if (!hasCheckedOffsetAgainstSlot) {
+            hasCheckedOffsetAgainstSlot = true;
+            warnIfOffsetMismatchesSlot(offset);
+        }
+
         if (shouldIgnoreExistingOffsetPosition(offset)) {
             offset = defaultStartingPos;
         }
@@ -688,14 +745,24 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         final int maxRetries = connectorConfig.maxRetries();
         final Duration delay = connectorConfig.retryDelay();
         int tryCount = 0;
+        final boolean isReplicationSlotBehindOffsetStore = offset.compareTo(defaultStartingPos) > 0;
         while (true) {
             try {
-                if (connectorConfig.slotSeekToKnownOffsetOnStart()) {
-                    validateSlotIsInExpectedState(walPosition);
+                if (connectorConfig.slotSeekToKnownOffsetOnStart() && isReplicationSlotBehindOffsetStore) {
+                    advanceReplicationSlot(walPosition);
                 }
                 return createReplicationStream(lsn, walPosition);
             }
             catch (Exception e) {
+                // dbz#2430: neither an invalidated slot nor a permanent error can succeed on retry, so fail fast
+                if (PostgresErrorHandler.isPrerequisiteStateError(e)) {
+                    throw new DebeziumException(String.format("Cannot start streaming from replication slot '%s' because prerequisite state is not met: %s",
+                            slotName, e.getMessage()), e);
+                }
+                if (PostgresErrorHandler.isPermanentError(e)) {
+                    throw new DebeziumException("Failed to start replication stream due to a non-retriable error", e);
+                }
+
                 String message = "Failed to start replication stream at " + lsn;
                 if (++tryCount > maxRetries) {
                     if (e.getMessage().matches(".*replication slot .* is active.*")) {
@@ -712,12 +779,41 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         }
     }
 
+    private void warnIfOffsetMismatchesSlot(Lsn offset) {
+        if (offset == null || !offset.isValid()) {
+            return;
+        }
+        // With driver keepalive flushing, the slot routinely moves past the stored offset while the connector
+        // is idle without any change being skipped, so a slot ahead of the offset is not a mismatch there.
+        if (slotLatestFlushedLsn != null && slotLatestFlushedLsn.isValid() && slotLatestFlushedLsn.compareTo(offset) > 0
+                && !connectorConfig.offsetSeekToSlotOnStart()
+                && connectorConfig.getLsnFlushMode() != PostgresConnectorConfig.LsnFlushMode.CONNECTOR_AND_DRIVER) {
+            offsetSlotMismatchDetected = true;
+            LOGGER.warn("The replication slot '{}' has confirmed flushed LSN '{}', which is past the stored offset LSN '{}'. "
+                    + "Changes between these positions will not be streamed again, and the search for the WAL resume position may wait "
+                    + "until the next transaction is written to the WAL. Review the '{}' setting if the slot should be trusted.",
+                    slotName, slotLatestFlushedLsn, offset, PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY.name());
+        }
+        if (serverWalEndLsn != null && serverWalEndLsn.isValid() && offset.compareTo(serverWalEndLsn) > 0) {
+            offsetSlotMismatchDetected = true;
+            LOGGER.warn("The stored offset LSN '{}' is past the current WAL position '{}' of the server. "
+                    + "The database or the replication slot '{}' may have been restored or recreated. "
+                    + "Streaming will not resume until the server's WAL position passes the stored offset LSN. Review the '{}' setting.",
+                    offset, serverWalEndLsn, slotName, PostgresConnectorConfig.OFFSET_SLOT_MISMATCH_STRATEGY.name());
+        }
+    }
+
+    @Override
+    public boolean isOffsetSlotMismatchDetected() {
+        return offsetSlotMismatchDetected;
+    }
+
     private boolean shouldIgnoreExistingOffsetPosition(Lsn offset) {
         return offset == null || !offset.isValid() ||
                 (offset.compareTo(defaultStartingPos) < 0 && connectorConfig.offsetSeekToSlotOnStart());
     }
 
-    protected void validateSlotIsInExpectedState(WalPositionLocator walPosition) throws SQLException {
+    protected void advanceReplicationSlot(WalPositionLocator walPosition) throws SQLException {
         Lsn lsn = walPosition.getLastCommitStoredLsn() != null ? walPosition.getLastCommitStoredLsn() : walPosition.getLastEventStoredLsn();
         if (lsn == null || !connectorConfig.isFlushLsnOnSource()) {
             return;
@@ -991,10 +1087,14 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
             }
 
             private void doFlushLsn(Lsn lsn) throws SQLException {
-                stream.setFlushedLSN(lsn.asLogSequenceNumber());
-                stream.setAppliedLSN(lsn.asLogSequenceNumber());
-
-                stream.forceUpdateStatus();
+                LogSequenceNumber newLsn = lsn.asLogSequenceNumber();
+                if (stream.getLastFlushedLSN().compareTo(newLsn) < 0) {
+                    stream.setFlushedLSN(newLsn);
+                }
+                if (stream.getLastAppliedLSN().compareTo(newLsn) < 0) {
+                    stream.setAppliedLSN(newLsn);
+                }
+                stream.forceUpdateStatus(); // Force update regardless as this acts as a keep-alive mechanism
             }
 
             @Override

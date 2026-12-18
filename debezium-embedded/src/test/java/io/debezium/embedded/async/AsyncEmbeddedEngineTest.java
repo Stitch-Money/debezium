@@ -9,31 +9,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.apache.kafka.common.config.ConfigDef;
-import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.file.FileStreamSourceConnector;
 import org.apache.kafka.connect.runtime.ConnectorConfig;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.runtime.standalone.StandaloneConfig;
 import org.apache.kafka.connect.source.SourceRecord;
-import org.apache.kafka.connect.storage.FileOffsetBackingStore;
 import org.apache.kafka.connect.transforms.Transformation;
-import org.apache.kafka.connect.util.Callback;
 import org.awaitility.Awaitility;
 import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,6 +43,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.DebeziumException;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.simple.SimpleSourceConnector;
 import io.debezium.doc.FixFor;
 import io.debezium.embedded.AbstractConnectorTest;
@@ -50,13 +52,16 @@ import io.debezium.embedded.DebeziumEngineTestUtils;
 import io.debezium.embedded.EmbeddedEngineChangeEvent;
 import io.debezium.embedded.EmbeddedEngineConfig;
 import io.debezium.embedded.EmbeddedEngineHeader;
-import io.debezium.embedded.KafkaConnectUtil;
+import io.debezium.embedded.async.DebeziumAsyncEngineTestUtils.OffsetTrackingTask;
 import io.debezium.engine.ChangeEvent;
 import io.debezium.engine.DebeziumEngine;
 import io.debezium.engine.StopEngineException;
 import io.debezium.engine.format.Json;
 import io.debezium.engine.format.KeyValueHeaderChangeEventFormat;
+import io.debezium.engine.spi.OffsetCommitPolicy;
 import io.debezium.junit.logging.LogInterceptor;
+import io.debezium.storage.kafka.offset.FailureEmulatingOffsetBackingStore;
+import io.debezium.storage.kafka.offset.KafkaFailureEmulatingOffsetStoreProvider;
 import io.debezium.util.LoggingContext;
 import io.debezium.util.Testing;
 
@@ -70,7 +75,7 @@ import ch.qos.logback.classic.Level;
 public class AsyncEmbeddedEngineTest {
     private static final Logger LOGGER = LoggerFactory.getLogger(AsyncEmbeddedEngineTest.class);
 
-    private static final int NUMBER_OF_LINES = 10;
+    private static final int NUMBER_OF_LINES = 1000;
     protected static final Path OFFSET_STORE_PATH = Testing.Files.createTestingPath("file-connector-offsets.txt").toAbsolutePath();
     private static final Path TEST_FILE_PATH = Testing.Files.createTestingPath("file-connector-input.txt").toAbsolutePath();
 
@@ -96,7 +101,7 @@ public class AsyncEmbeddedEngineTest {
     void testEngineBasicLifecycle() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -152,7 +157,7 @@ public class AsyncEmbeddedEngineTest {
         final int NUMBER_OF_TASKS = 5;
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, String.valueOf(NUMBER_OF_TASKS));
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), String.valueOf(NUMBER_OF_TASKS));
         props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), DebeziumAsyncEngineTestUtils.MultiTaskSimpleSourceConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
@@ -186,11 +191,57 @@ public class AsyncEmbeddedEngineTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#1201")
+    void testTaskConfigurationIsLoggedWithMaskedPasswords() throws Exception {
+        final LogInterceptor logInterceptor = new LogInterceptor(AsyncEmbeddedEngine.class);
+        logInterceptor.setLoggerLevel(AsyncEmbeddedEngine.class, Level.DEBUG);
+
+        final Properties props = new Properties();
+        props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
+        props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), SimpleSourceConnector.class.getName());
+        props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.put(SimpleSourceConnector.BATCH_COUNT, 1);
+        props.setProperty("database.password", "this-should-be-masked");
+
+        final AtomicInteger recordsRead = new AtomicInteger(0);
+        DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
+        engine = builder
+                .using(props)
+                .notifying((records, committer) -> {
+                    for (SourceRecord record : records) {
+                        recordsRead.incrementAndGet();
+                        committer.markProcessed(record);
+                    }
+                })
+                .using(this.getClass().getClassLoader())
+                .build();
+
+        ExecutorService exec = Executors.newFixedThreadPool(1);
+        exec.execute(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            engine.run();
+        });
+
+        Awaitility.await()
+                .alias("Haven't read the record in time")
+                .pollInterval(100, TimeUnit.MILLISECONDS)
+                .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                .until(() -> recordsRead.get() >= 1);
+
+        stopEngine();
+
+        // The task configuration is logged at DEBUG level with passwords masked
+        assertThat(logInterceptor.containsMessage("Config #0")).isTrue();
+        assertThat(logInterceptor.containsMessage("this-should-be-masked")).isFalse();
+    }
+
+    @Test
     void testTasksAreStoppedIfSomeFailsToStart() {
         final int NUMBER_OF_TASKS = 10;
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, String.valueOf(NUMBER_OF_TASKS));
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), String.valueOf(NUMBER_OF_TASKS));
         props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), DebeziumAsyncEngineTestUtils.AlmostRandomlyFailingDuringStartConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
@@ -236,7 +287,7 @@ public class AsyncEmbeddedEngineTest {
     void testHeaderConverter() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -277,7 +328,7 @@ public class AsyncEmbeddedEngineTest {
     void testCompletionCallbackCalledUponSuccess() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -316,7 +367,7 @@ public class AsyncEmbeddedEngineTest {
         // Add a few more lines, and then verify they are consumed ...
         appendLinesToSource(NUMBER_OF_LINES);
         recordsLatch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
-        assertThat(recordsSent.get()).isEqualTo(20);
+        assertThat(recordsSent.get()).isEqualTo(NUMBER_OF_LINES * 2);
 
         stopEngine();
         callbackLatch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
@@ -327,7 +378,7 @@ public class AsyncEmbeddedEngineTest {
     void testCompletionCallbackCalledUponFailure() throws Exception {
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), DebeziumAsyncEngineTestUtils.InterruptedConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
@@ -363,7 +414,7 @@ public class AsyncEmbeddedEngineTest {
     void testErrorInConnectorCallbackDoesNotBlockShutdown() throws Exception {
         final Properties props = new Properties();
         props.put(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.put(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.put(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.put(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -423,7 +474,7 @@ public class AsyncEmbeddedEngineTest {
     void testCannotStopWhileTasksAreStarting() throws Exception {
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), AsyncEmbeddedEngineTest.WaitInTaskStartConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
@@ -467,7 +518,7 @@ public class AsyncEmbeddedEngineTest {
     void testCannotStopAlreadyStoppedEngine() throws Exception {
         final Properties props = new Properties();
         props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), DebeziumAsyncEngineTestUtils.NoOpConnector.class.getName());
         props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.put(SimpleSourceConnector.BATCH_COUNT, 1);
@@ -502,10 +553,112 @@ public class AsyncEmbeddedEngineTest {
     }
 
     @Test
+    void testTaskIsStoppedEvenWhenConsumerIsBlockedDuringShutdown() throws Exception {
+        final Properties props = new Properties();
+
+        props.put(SimpleSourceConnector.BATCH_COUNT, 1);
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, DebeziumAsyncEngineTestUtils.StopTrackingConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+
+        // short timeout so the engine gives up on the starved stop callable quickly
+        props.setProperty(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS.name(), "1000");
+
+        DebeziumAsyncEngineTestUtils.StopTrackingTask.stopInvoked.set(false);
+
+        final ReentrantLock blockedSink = new ReentrantLock();
+
+        DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
+
+        engine = builder
+                .using(props)
+                .using(new TestEngineConnectorCallback())
+                .notifying((records, committer) -> {
+                    blockedSink.lock();
+                    blockedSink.unlock();
+                }).build();
+
+        blockedSink.lock();
+
+        try {
+            engineExecSrv.submit(() -> {
+                LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+                engine.run();
+            });
+
+            // the engine must be blocked
+            Awaitility.await()
+                    .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                    .until(blockedSink::hasQueuedThreads);
+
+            engine.close();
+
+            assertThat(isEngineRunning.get()).isFalse();
+            assertThat(runningTasks.get()).isEqualTo(0);
+            assertThat(DebeziumAsyncEngineTestUtils.StopTrackingTask.stopInvoked.get()).isTrue();
+        }
+        finally {
+            blockedSink.unlock();
+        }
+    }
+
+    @Test
+    void testTaskIsStoppedOnlyAfterProcessedOffsetsAreStored() throws Exception {
+        final Properties props = new Properties();
+
+        props.setProperty(SimpleSourceConnector.BATCH_COUNT, "1");
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(SimpleSourceConnector.RECORD_COUNT_PER_BATCH, "2");
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, DebeziumAsyncEngineTestUtils.OffsetTrackingConnector.class.getName());
+
+        OffsetTrackingTask.stopInvoked.set(false);
+
+        final ReentrantLock busySink = new ReentrantLock();
+
+        engine = new AsyncEmbeddedEngine.AsyncEngineBuilder<SourceRecord>()
+                .using(props)
+                .notifying((records, committer) -> {
+                    committer.markProcessed(records.get(0));
+
+                    // still busy with the batch while the engine is closing
+                    busySink.lock();
+                    busySink.unlock();
+                    committer.markProcessed(records.get(1));
+                }).build();
+
+        final CompletableFuture<Void> closing;
+        busySink.lock();
+        try {
+            engineExecSrv.submit(engine);
+
+            Awaitility.await()
+                    .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                    .until(busySink::hasQueuedThreads);
+
+            closing = CompletableFuture.runAsync(this::stopEngine);
+
+            // the task must not be stopped while its batch is still being processed
+            Awaitility.await()
+                    .during(1, TimeUnit.SECONDS)
+                    .atMost(2, TimeUnit.SECONDS)
+                    .until(() -> !OffsetTrackingTask.stopInvoked.get());
+        }
+        finally {
+            busySink.unlock();
+        }
+        closing.get(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
+
+        // the task was stopped only after the batch, so every processed offset is stored
+        assertThat(OffsetTrackingTask.stopInvoked.get()).isTrue();
+        assertThat(OffsetTrackingTask.processedOffset.get()).isEqualTo(OffsetTrackingTask.storedOffset.get());
+    }
+
+    @Test
     void testExecuteSmt() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -572,7 +725,7 @@ public class AsyncEmbeddedEngineTest {
     void testCloseSmt() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -611,7 +764,7 @@ public class AsyncEmbeddedEngineTest {
     void testPollingIsRetriedUponFailure() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, SimpleSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -645,7 +798,7 @@ public class AsyncEmbeddedEngineTest {
     void testConnectorFailsIfMaxRetriesExceeded() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, SimpleSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -688,7 +841,7 @@ public class AsyncEmbeddedEngineTest {
     void testEngineBasicLifecycleConsumerSequentially() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -703,7 +856,7 @@ public class AsyncEmbeddedEngineTest {
     void testEngineBasicLifecycleConsumerNonSequentially() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -719,7 +872,7 @@ public class AsyncEmbeddedEngineTest {
     void testCompletionCallbackCalledAfterConnectorStop() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -752,20 +905,13 @@ public class AsyncEmbeddedEngineTest {
                 })
                 .using(new DebeziumEngine.ConnectorCallback() {
                     @Override
-                    public void connectorStarted() {
-                        isEngineRunning.compareAndExchange(false, true);
+                    public void taskStarted() {
+                        runningTasks.incrementAndGet();
                     }
 
                     @Override
                     public void connectorStopped() {
-                        try {
-                            Thread.sleep(1_000); // sleep 1 second to make sure we don't return too early
-                        }
-                        catch (InterruptedException e) {
-                            LOGGER.warn("Connector callback was interrupted.");
-                        }
                         connectorCallbackCalled.set(true);
-                        isEngineRunning.set(false);
                     }
                 }).build();
 
@@ -773,7 +919,8 @@ public class AsyncEmbeddedEngineTest {
             LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
             engine.run();
         });
-        waitForEngineToStart();
+        waitForTasksToStart(1);
+        recordsLatch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
         LOGGER.info("Stopping engine");
         engine.close();
         // If assertThat(connectorCallbackCalled.get()).isTrue() in completion callback throws, we will time out here.
@@ -787,7 +934,7 @@ public class AsyncEmbeddedEngineTest {
     void testDefaultBuilderFactory() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -831,7 +978,7 @@ public class AsyncEmbeddedEngineTest {
     void testSmtReturnsNullToProcessor() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -876,7 +1023,7 @@ public class AsyncEmbeddedEngineTest {
     void testSmtReturnsNullToProcessorAndConvertor() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -918,11 +1065,92 @@ public class AsyncEmbeddedEngineTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#2877")
+    void testCommitsOffsetsOfRecordsDroppedByTransformationInBatch() throws Exception {
+        assertRecordsDroppedByTransformationAreNotReadAgain(AsyncEmbeddedEngine.AsyncEngineBuilder::new, SourceRecord::value);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2877")
+    void testCommitsOffsetsOfRecordsDroppedByTransformationInConvertingBatch() throws Exception {
+        this.<EmbeddedEngineChangeEvent> assertRecordsDroppedByTransformationAreNotReadAgain(
+                () -> new AsyncEmbeddedEngine.AsyncEngineBuilder<>(KeyValueHeaderChangeEventFormat.of(Json.class, Json.class, Json.class)),
+                record -> record.value());
+    }
+
+    /**
+     * Runs the engine with a transformation that drops every record, restarts it without dropping, and verifies that only the records
+     * added after the restart reach the handler. If the offsets of the dropped records were not committed, the engine would read them again.
+     */
+    private <R> void assertRecordsDroppedByTransformationAreNotReadAgain(Supplier<DebeziumEngine.Builder<R>> builders,
+                                                                         Function<R, Object> value)
+            throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        props.setProperty("transforms", "drop");
+        props.setProperty("transforms.drop.type", "io.debezium.embedded.async.AsyncEmbeddedEngineTest$SwitchableDropTransform");
+
+        final List<Object> delivered = new CopyOnWriteArrayList<>();
+
+        // Every record is dropped, so the handler only receives empty batches
+        SwitchableDropTransform.reset(true);
+        appendLinesToSource(NUMBER_OF_LINES);
+        final CountDownLatch allDropped = new CountDownLatch(1);
+        runEngineUntil(builders.get(), props, delivered, value, allDropped,
+                () -> SwitchableDropTransform.applied.get() >= NUMBER_OF_LINES);
+        assertThat(delivered).isEmpty();
+
+        // After the restart, the engine must resume after the dropped records
+        SwitchableDropTransform.reset(false);
+        appendLinesToSource(NUMBER_OF_LINES);
+        final String lastLine = DebeziumEngineTestUtils.generateLine(2 * NUMBER_OF_LINES);
+        final CountDownLatch lastLineDelivered = new CountDownLatch(1);
+        runEngineUntil(builders.get(), props, delivered, value, lastLineDelivered,
+                () -> delivered.stream().anyMatch(v -> String.valueOf(v).contains(lastLine)));
+        assertThat(delivered).hasSize(NUMBER_OF_LINES);
+        assertThat(String.valueOf(delivered.get(0))).contains(DebeziumEngineTestUtils.generateLine(NUMBER_OF_LINES + 1));
+    }
+
+    private <R> void runEngineUntil(DebeziumEngine.Builder<R> builder, Properties props, List<Object> delivered, Function<R, Object> value,
+                                    CountDownLatch latch, Supplier<Boolean> condition)
+            throws Exception {
+        final DebeziumEngine<R> testEngine = builder
+                .using(props)
+                .using(new TestEngineConnectorCallback())
+                .notifying((records, committer) -> {
+                    for (R r : records) {
+                        delivered.add(value.apply(r));
+                        committer.markProcessed(r);
+                    }
+                    committer.markBatchFinished();
+                    if (condition.get()) {
+                        latch.countDown();
+                    }
+                }).build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            testEngine.run();
+        });
+        latch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
+        assertThat(latch.getCount()).isEqualTo(0);
+
+        testEngine.close();
+        Awaitility.await().atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS).until(() -> !isEngineRunning.get());
+    }
+
+    @Test
     @FixFor("DBZ-8936")
     void testGracefullyShutDownUponStopEngineException() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -985,7 +1213,7 @@ public class AsyncEmbeddedEngineTest {
     void testOffsetIsCommittedUponStopEngineException() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -1056,11 +1284,314 @@ public class AsyncEmbeddedEngineTest {
     }
 
     @Test
+    void testOffsetIsCommittedUponCountdown() throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> builder = DebeziumEngine.create(Connect.class, Connect.class, Connect.class,
+                ConvertingAsyncEngineBuilderFactory.class.getName());
+
+        appendLinesToSource(NUMBER_OF_LINES);
+        CountDownLatch recordsLatch = new CountDownLatch(NUMBER_OF_LINES);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> firstIteration = builder
+                .using(props)
+                .shutdown(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                        .after()
+                        .records(2)
+                        .build())
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> recordsLatch.countDown())
+                .build();
+
+        firstIteration.run();
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.MINUTES)
+                .untilAsserted(() -> assertThat(recordsLatch.getCount())
+                        .isEqualTo(NUMBER_OF_LINES - 2));
+
+        CountDownLatch latch = new CountDownLatch(NUMBER_OF_LINES - 2);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> secondIteration = builder
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> latch.countDown())
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            secondIteration.run();
+        });
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(latch.getCount())
+                        .isEqualTo(0L));
+    }
+
+    @Test
+    void testOffsetIsCommittedBeforeCountdown() throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> builder = DebeziumEngine.create(Connect.class, Connect.class, Connect.class,
+                ConvertingAsyncEngineBuilderFactory.class.getName());
+
+        appendLinesToSource(NUMBER_OF_LINES);
+        CountDownLatch recordsLatch = new CountDownLatch(NUMBER_OF_LINES);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> firstIteration = builder
+                .using(props)
+                .shutdown(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                        .before()
+                        .records(2)
+                        .build())
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> recordsLatch.countDown())
+                .build();
+
+        firstIteration.run();
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.MINUTES)
+                .untilAsserted(() -> assertThat(recordsLatch.getCount())
+                        .isEqualTo(NUMBER_OF_LINES - 1));
+
+        CountDownLatch latch = new CountDownLatch(NUMBER_OF_LINES - 3);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> secondIteration = builder
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> latch.countDown())
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            secondIteration.run();
+        });
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(latch.getCount())
+                        .isEqualTo(0L));
+    }
+
+    @Test
+    void testOffsetIsCommittedBeforeCustomShutdown() throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> builder = DebeziumEngine.create(Connect.class, Connect.class, Connect.class,
+                ConvertingAsyncEngineBuilderFactory.class.getName());
+
+        appendLinesToSource(NUMBER_OF_LINES);
+        CountDownLatch recordsLatch = new CountDownLatch(NUMBER_OF_LINES);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> firstIteration = builder
+                .using(props)
+                .shutdown(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                        .before()
+                        .custom(event -> event
+                                .record()
+                                .value()
+                                .value()
+                                .equals("Generated line number 2"))
+                        .build())
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> recordsLatch.countDown())
+                .build();
+
+        firstIteration.run();
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(recordsLatch.getCount())
+                        .isEqualTo(NUMBER_OF_LINES - 1));
+
+        CountDownLatch latch = new CountDownLatch(NUMBER_OF_LINES - 3);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> secondIteration = builder
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> latch.countDown())
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            secondIteration.run();
+        });
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(latch.getCount())
+                        .isEqualTo(0L));
+    }
+
+    @Test
+    void testOffsetIsCommittedUponCustomShutdown() throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> builder = DebeziumEngine.create(Connect.class, Connect.class, Connect.class,
+                ConvertingAsyncEngineBuilderFactory.class.getName());
+
+        appendLinesToSource(NUMBER_OF_LINES);
+        CountDownLatch recordsLatch = new CountDownLatch(NUMBER_OF_LINES);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> firstIteration = builder
+                .using(props)
+                .shutdown(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                        .after()
+                        .custom(event -> event
+                                .record()
+                                .value()
+                                .value()
+                                .equals("Generated line number 2"))
+                        .build())
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> recordsLatch.countDown())
+                .build();
+
+        firstIteration.run();
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.MINUTES)
+                .untilAsserted(() -> assertThat(recordsLatch.getCount())
+                        .isEqualTo(NUMBER_OF_LINES - 2));
+
+        CountDownLatch latch = new CountDownLatch(NUMBER_OF_LINES - 2);
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> secondIteration = builder
+                .using(new TestEngineConnectorCallback())
+                .notifying(record -> latch.countDown())
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            secondIteration.run();
+        });
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(latch.getCount())
+                        .isEqualTo(0L));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3038")
+    void testOffsetIsCommittedUponCustomShutdownInBatch() throws Exception {
+        assertBatchShutdownCompletes(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                .after()
+                .custom(event -> event.record().value().value().equals("Generated line number 2"))
+                .build(), 2);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3038")
+    void testOffsetIsCommittedBeforeCustomShutdownInBatch() throws Exception {
+        assertBatchShutdownCompletes(new DebeziumShutdown.Builder<ChangeEvent<SourceRecord, SourceRecord>>()
+                .before()
+                .custom(event -> event.record().value().value().equals("Generated line number 2"))
+                .build(), 2);
+    }
+
+    /**
+     * Stops a converting engine with a batch consumer through the given shutdown strategy, which matches the line
+     * {@code triggeringLine}. The engine must complete successfully, and a second run must resume after that line.
+     */
+    private void assertBatchShutdownCompletes(DebeziumEngine.Shutdown<ChangeEvent<SourceRecord, SourceRecord>> shutdown, int triggeringLine)
+            throws Exception {
+        final Properties props = new Properties();
+        props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
+        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
+        props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+        props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
+        props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
+        props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
+        DebeziumEngine.Builder<ChangeEvent<SourceRecord, SourceRecord>> builder = DebeziumEngine.create(Connect.class, Connect.class, Connect.class,
+                ConvertingAsyncEngineBuilderFactory.class.getName());
+
+        appendLinesToSource(NUMBER_OF_LINES);
+        final AtomicBoolean completedWithSuccess = new AtomicBoolean(false);
+        final AtomicReference<Throwable> completionError = new AtomicReference<>();
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> firstIteration = builder
+                .using(props)
+                .shutdown(shutdown)
+                .using(new TestEngineConnectorCallback())
+                .using((success, message, error) -> {
+                    completedWithSuccess.set(success);
+                    completionError.set(error);
+                })
+                .notifying((records, committer) -> {
+                    for (ChangeEvent<SourceRecord, SourceRecord> record : records) {
+                        committer.markProcessed(record);
+                    }
+                    committer.markBatchFinished();
+                })
+                .build();
+
+        firstIteration.run();
+
+        assertThat(completionError.get()).isNull();
+        assertThat(completedWithSuccess.get()).isTrue();
+
+        CountDownLatch latch = new CountDownLatch(NUMBER_OF_LINES - triggeringLine);
+        final AtomicReference<Object> firstValue = new AtomicReference<>();
+
+        final DebeziumEngine<ChangeEvent<SourceRecord, SourceRecord>> secondIteration = builder
+                .using(new TestEngineConnectorCallback())
+                .using((success, message, error) -> {
+                })
+                .notifying((records, committer) -> {
+                    for (ChangeEvent<SourceRecord, SourceRecord> record : records) {
+                        firstValue.compareAndSet(null, record.value().value());
+                        latch.countDown();
+                        committer.markProcessed(record);
+                    }
+                    committer.markBatchFinished();
+                })
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            secondIteration.run();
+        });
+
+        Awaitility.await()
+                .atMost(5, TimeUnit.SECONDS)
+                .untilAsserted(() -> assertThat(latch.getCount())
+                        .isEqualTo(0L));
+        assertThat(firstValue.get()).isEqualTo("Generated line number " + (triggeringLine + 1));
+
+        secondIteration.close();
+    }
+
+    @Test
     @FixFor("DBZ-8948")
     void testPollingCallbacksAreCalled() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -1139,7 +1670,7 @@ public class AsyncEmbeddedEngineTest {
     void testCanStopEngineFromPollingCallback() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
@@ -1197,16 +1728,16 @@ public class AsyncEmbeddedEngineTest {
     void testOffsetStorageFailure() throws Exception {
         final Properties props = new Properties();
         props.setProperty(ConnectorConfig.NAME_CONFIG, "debezium-engine");
-        props.setProperty(ConnectorConfig.TASKS_MAX_CONFIG, "1");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
         props.setProperty(ConnectorConfig.CONNECTOR_CLASS_CONFIG, FileStreamSourceConnector.class.getName());
-        props.setProperty(EmbeddedEngineConfig.OFFSET_STORAGE.name(), KafkaFailureEmulatingOffsetBackingStore.class.getName());
-        props.setProperty(EmbeddedEngineConfig.OFFSET_FLUSH_INTERVAL_MS.name(), "4000");
+        props.setProperty(EmbeddedEngineConfig.OFFSET_STORAGE.name(), KafkaFailureEmulatingOffsetStoreProvider.NAME);
+        props.setProperty(EmbeddedEngineConfig.OFFSET_FLUSH_INTERVAL_MS.name(), "500");
         props.setProperty(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
         props.setProperty(WorkerConfig.OFFSET_COMMIT_INTERVAL_MS_CONFIG, "0");
         props.setProperty(FileStreamSourceConnector.FILE_CONFIG, TEST_FILE_PATH.toAbsolutePath().toString());
         props.setProperty(FileStreamSourceConnector.TOPIC_CONFIG, "testTopic");
 
-        CountDownLatch latch = new CountDownLatch(1);
+        CountDownLatch latch = new CountDownLatch(2);
         DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
         engine = builder
                 .using(props)
@@ -1228,10 +1759,12 @@ public class AsyncEmbeddedEngineTest {
 
         appendLinesToSource(1);
         latch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
-        assertThat(latch.getCount()).isEqualTo(0);
+        assertThat(latch.getCount()).isEqualTo(1);
 
         appendLinesToSource(1);
-        Awaitility.await().atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS).until(() -> KafkaFailureEmulatingOffsetBackingStore.counter.get() == 2);
+        latch.await(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS);
+        assertThat(latch.getCount()).isEqualTo(0);
+        Awaitility.await().atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS).until(() -> FailureEmulatingOffsetBackingStore.counter.get() >= 2);
     }
 
     private void runEngineBasicLifecycleWithConsumer(final Properties props) throws IOException, InterruptedException {
@@ -1264,6 +1797,47 @@ public class AsyncEmbeddedEngineTest {
         assertThat(allLatch.getCount()).isEqualTo(0);
 
         assertThat(interceptor.containsMessage("Using io.debezium.embedded.async.AsyncEmbeddedEngine$ParallelSmtConsumerProcessor processor"));
+
+        stopEngine();
+    }
+
+    @Test
+    @FixFor("DBZ-4664")
+    void testOffsetCommitPolicyCalledDuringIdlePeriod() throws Exception {
+        final AtomicBoolean idleCommitAttempted = new AtomicBoolean(false);
+        final OffsetCommitPolicy trackingPolicy = (numberOfMessages, timeSinceLastCommit) -> {
+            if (numberOfMessages == 0) {
+                idleCommitAttempted.set(true);
+            }
+            return true;
+        };
+
+        final Properties props = new Properties();
+        props.put(EmbeddedEngineConfig.ENGINE_NAME.name(), "testing-connector");
+        props.setProperty(CommonConnectorConfig.TASKS_MAX.name(), "1");
+        props.put(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), DebeziumAsyncEngineTestUtils.NoOpConnector.class.getName());
+        props.put(StandaloneConfig.OFFSET_STORAGE_FILE_FILENAME_CONFIG, OFFSET_STORE_PATH.toAbsolutePath().toString());
+
+        DebeziumEngine.Builder<SourceRecord> builder = new AsyncEmbeddedEngine.AsyncEngineBuilder<>();
+        engine = builder
+                .using(props)
+                .using(trackingPolicy)
+                .using(new TestEngineConnectorCallback())
+                .notifying((records, committer) -> {
+                })
+                .build();
+
+        engineExecSrv.submit(() -> {
+            LoggingContext.forConnector(getClass().getSimpleName(), "", "engine");
+            engine.run();
+        });
+        waitForTasksToStart(1);
+
+        Awaitility.await()
+                .alias("Offset commit policy was not called during idle period")
+                .pollInterval(50, TimeUnit.MILLISECONDS)
+                .atMost(AbstractConnectorTest.waitTimeForEngine(), TimeUnit.SECONDS)
+                .until(idleCommitAttempted::get);
 
         stopEngine();
     }
@@ -1391,13 +1965,20 @@ public class AsyncEmbeddedEngineTest {
         }
     }
 
-    public static class OddIsNullTransform implements Transformation<SourceRecord> {
+    public static class SwitchableDropTransform implements Transformation<SourceRecord> {
 
-        public static int counter = 0;
+        public static final AtomicBoolean dropping = new AtomicBoolean(false);
+        public static final AtomicInteger applied = new AtomicInteger(0);
+
+        public static void reset(boolean drop) {
+            dropping.set(drop);
+            applied.set(0);
+        }
 
         @Override
         public SourceRecord apply(SourceRecord record) {
-            return (++counter % 2 == 0) ? record : null;
+            applied.incrementAndGet();
+            return dropping.get() ? null : record;
         }
 
         @Override
@@ -1417,26 +1998,30 @@ public class AsyncEmbeddedEngineTest {
         }
     }
 
-    static class KafkaFailureEmulatingOffsetBackingStore
-            extends FileOffsetBackingStore {
+    public static class OddIsNullTransform implements Transformation<SourceRecord> {
 
-        private static final AtomicInteger counter = new AtomicInteger();
+        public static AtomicInteger counter = new AtomicInteger(0);
 
-        KafkaFailureEmulatingOffsetBackingStore() {
-            super(KafkaConnectUtil.converterForOffsetStore());
-
-            counter.set(0);
+        @Override
+        public SourceRecord apply(SourceRecord record) {
+            return (counter.incrementAndGet() % 2 == 0) ? record : null;
         }
 
         @Override
-        public Future<Void> set(Map<ByteBuffer, ByteBuffer> values, Callback<Void> callback) {
-            if (counter.getAndIncrement() == 0) {
-                throw new InterruptException("Spurious offset storage failure");
-            }
-
-            return super.set(values, callback);
+        public ConfigDef config() {
+            // Nothing to do.
+            return null;
         }
 
+        @Override
+        public void close() {
+            // Nothing to do.
+        }
+
+        @Override
+        public void configure(Map<String, ?> map) {
+            // Nothing to do.
+        }
     }
 
 }

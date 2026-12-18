@@ -5,10 +5,14 @@
  */
 package io.debezium.connector.mongodb.sink.junit;
 
+import java.time.Duration;
+
 import org.testcontainers.containers.Network;
+import org.testcontainers.images.PullPolicy;
 
 import io.debezium.testing.testcontainers.MongoDbReplicaSet;
 import io.debezium.testing.testcontainers.MongoDbShardedCluster;
+import io.debezium.testing.testcontainers.testhelper.TestInfrastructureHelper;
 import io.debezium.testing.testcontainers.util.ParsingPortResolver;
 
 public final class NetworkIsolatedMongoDbDatabaseProvider {
@@ -28,7 +32,7 @@ public final class NetworkIsolatedMongoDbDatabaseProvider {
     }
 
     public NetworkIsolatedMongoDbDatabaseProvider() {
-        this(null);
+        this(TestInfrastructureHelper.getNetwork());
     }
 
     private MongoDbReplicaSet.Builder dockerReplicaSetBuilder() {
@@ -37,6 +41,7 @@ public final class NetworkIsolatedMongoDbDatabaseProvider {
         var replicaSize = Integer.parseInt(System.getProperty(MONGO_REPLICA_SIZE, "1"));
 
         var builder = MongoDbReplicaSet.replicaSet()
+                .withImagePullPolicy(PullPolicy.ageBased(Duration.ofHours(8)))
                 .memberCount(replicaSize)
                 .portResolver(portResolver);
         if (network != null) {
@@ -75,6 +80,7 @@ public final class NetworkIsolatedMongoDbDatabaseProvider {
         var replicaSize = Integer.parseInt(System.getProperty(MONGO_SHARD_REPLICA_SIZE, "1"));
 
         var builder = MongoDbShardedCluster.shardedCluster()
+                .withImagePullPolicy(PullPolicy.ageBased(Duration.ofHours(8)))
                 .shardCount(shardSize)
                 .replicaCount(replicaSize)
                 .routerCount(1)

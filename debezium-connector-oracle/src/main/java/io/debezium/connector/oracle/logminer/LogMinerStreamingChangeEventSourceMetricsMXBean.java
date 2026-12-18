@@ -28,11 +28,6 @@ public interface LogMinerStreamingChangeEventSourceMetricsMXBean
     long getMillisecondsToKeepTransactionsInBuffer();
 
     /**
-     * @return number of milliseconds that the connector sleeps between LogMiner queries
-     */
-    long getSleepTimeInMilliseconds();
-
-    /**
      * @return the current system change number of the database
      */
     BigInteger getCurrentScn();
@@ -77,14 +72,6 @@ public interface LogMinerStreamingChangeEventSourceMetricsMXBean
     String[] getMinedLogFileNames();
 
     /**
-     * Specifies the maximum gap between the start and end system change number range used for
-     * querying changes from LogMiner.
-     *
-     * @return the LogMiner query batch size
-     */
-    int getBatchSize();
-
-    /**
      * @return the minimum number of logs used by a mining session
      */
     long getMinimumMinedLogCount();
@@ -93,6 +80,11 @@ public interface LogMinerStreamingChangeEventSourceMetricsMXBean
      * @return the maximum number of logs used by a mining session
      */
     long getMaximumMinedLogCount();
+
+    /**
+     * @return the current number of logs used by a mining session
+     */
+    long getCurrentMinedLogCount();
 
     /**
      * @return the minimum SCN used for reading the current mined logs.
@@ -159,6 +151,13 @@ public interface LogMinerStreamingChangeEventSourceMetricsMXBean
      * @return number of times the system change number does not change over consecutive LogMiner queries
      */
     long getScnFreezeCount();
+
+    /**
+     * @return number of times a transaction id without a sequence matched more than one transaction in flight with
+     * the same undo segment and slot, which means that the end of all but the most recent of them was missed;
+     * counted once per mining pass for each transaction whose end was missed
+     */
+    long getAmbiguousTransactionIdCount();
 
     /**
      * @return duration of the last LogMiner query execution in milliseconds
@@ -308,6 +307,11 @@ public interface LogMinerStreamingChangeEventSourceMetricsMXBean
      * @return the number of transactions that were abandoned from the transaction buffer
      */
     long getAbandonedTransactionCount();
+
+    /**
+     * @return the total number of transactions abandoned from the transaction buffer since the connector started
+     */
+    long getTotalAbandonedTransactionCount();
 
     /**
      * @return the number of events that were partially rolled back in committed transactions

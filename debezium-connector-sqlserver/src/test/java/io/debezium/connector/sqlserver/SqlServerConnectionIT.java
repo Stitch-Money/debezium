@@ -12,10 +12,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
@@ -27,7 +29,11 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import io.debezium.bean.StandardBeanNames;
+import io.debezium.config.CommonConnectorConfig;
+import io.debezium.config.CommonConnectorConfig.EventConvertingFailureHandlingMode;
 import io.debezium.config.Configuration;
+import io.debezium.connector.SnapshotType;
 import io.debezium.connector.sqlserver.util.TestHelper;
 import io.debezium.doc.FixFor;
 import io.debezium.jdbc.JdbcValueConverters;
@@ -41,6 +47,7 @@ import io.debezium.relational.TableSchemaBuilder;
 import io.debezium.schema.FieldNameSelector;
 import io.debezium.schema.SchemaNameAdjuster;
 import io.debezium.schema.SchemaTopicNamingStrategy;
+import io.debezium.snapshot.SnapshotterServiceProvider;
 import io.debezium.util.Testing;
 
 /**
@@ -262,7 +269,8 @@ public class SqlServerConnectionIT {
                     new SqlServerValueConverters(JdbcValueConverters.DecimalMode.PRECISE, TemporalPrecisionMode.ADAPTIVE, null),
                     connection.getDefaultValueConverter(),
                     SchemaNameAdjuster.NO_OP, new CustomConverterRegistry(null), SchemaBuilder.struct().build(),
-                    FieldNameSelector.defaultSelector(SchemaNameAdjuster.NO_OP), true);
+                    FieldNameSelector.defaultSelector(SchemaNameAdjuster.NO_OP), true,
+                    EventConvertingFailureHandlingMode.WARN);
 
             assertColumnHasNotDefaultValue(table, "int_no_default_not_null");
             assertColumnHasDefaultValue(table, "int_no_default", null, tableSchemaBuilder);
@@ -471,7 +479,8 @@ public class SqlServerConnectionIT {
                     new SqlServerValueConverters(JdbcValueConverters.DecimalMode.PRECISE, TemporalPrecisionMode.ADAPTIVE, null),
                     connection.getDefaultValueConverter(),
                     SchemaNameAdjuster.NO_OP, new CustomConverterRegistry(null), SchemaBuilder.struct().build(),
-                    FieldNameSelector.defaultSelector(SchemaNameAdjuster.NO_OP), true);
+                    FieldNameSelector.defaultSelector(SchemaNameAdjuster.NO_OP), true,
+                    EventConvertingFailureHandlingMode.WARN);
 
             assertColumnHasNotDefaultValue(table, "int_no_default_not_null");
             assertColumnHasDefaultValue(table, "int_no_default", null, tableSchemaBuilder);
@@ -566,6 +575,24 @@ public class SqlServerConnectionIT {
     }
 
     @Test
+    @FixFor("DBZ-9336")
+    public void shouldReturnTrueWhenCdcEnabledOnDatabaseButNoTablesTracked() throws Exception {
+        // Setup: create the database (the @BeforeEach drops it, so we must recreate it)
+        try (SqlServerConnection connection = TestHelper.adminConnection()) {
+            connection.connect();
+            connection.execute("CREATE DATABASE " + TestHelper.TEST_DATABASE_1);
+            connection.execute("USE " + TestHelper.TEST_DATABASE_1);
+
+            // 1. Enable CDC at the DATABASE level only — do NOT enable on any table
+            TestHelper.enableDbCdc(connection, TestHelper.TEST_DATABASE_1);
+
+            // 2. This should return TRUE (CDC schema is accessible, user has access)
+            assertThat(connection.checkIfConnectedUserHasAccessToCDCTable(TestHelper.TEST_DATABASE_1))
+                    .isTrue();
+        }
+    }
+
+    @Test
     @FixFor("DBZ-5496")
     public void shouldConnectToASingleDatabase() throws Exception {
         TestHelper.createTestDatabase();
@@ -597,6 +624,284 @@ public class SqlServerConnectionIT {
                     .isInstanceOf(SQLException.class)
                     .hasMessage("The query has timed out.");
         }
+    }
+
+    @Test
+    @FixFor("DBZ-1877")
+    void reconnectShouldRebuildConnectionWithAutoCommitDisabled() throws SQLException {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection connection = TestHelper.testConnection()) {
+            assertThat(connection.connection().getAutoCommit()).isFalse();
+
+            connection.reconnect();
+
+            assertThat(connection.connection().getAutoCommit()).isFalse();
+        }
+    }
+
+    @Test
+    @FixFor("DBZ-1877")
+    void reconnectShouldRecoverAfterServerKillsSession() throws Exception {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection connection = TestHelper.testConnection()) {
+            connection.connect();
+
+            Connection before = connection.connection();
+            int spid = currentSpid(connection);
+            try (SqlServerConnection admin = TestHelper.adminConnection()) {
+                admin.connect();
+                admin.execute("KILL " + spid);
+            }
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !connection.isValid());
+
+            connection.reconnect();
+
+            assertThat(connection.isValid()).isTrue();
+            assertThat(connection.connection()).isNotSameAs(before);
+            assertThat(connection.connection().getAutoCommit()).isFalse();
+        }
+    }
+
+    @Test
+    @FixFor("DBZ-1877")
+    void isValidShouldDistinguishKilledFromHealthyConnections() throws Exception {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection data = TestHelper.testConnection();
+                SqlServerConnection metadata = TestHelper.testConnection()) {
+            data.connect();
+            metadata.connect();
+
+            int dataSpid = currentSpid(data);
+            try (SqlServerConnection admin = TestHelper.adminConnection()) {
+                admin.connect();
+                admin.execute("KILL " + dataSpid);
+            }
+
+            Awaitility.await().atMost(10, TimeUnit.SECONDS).until(() -> !data.isValid());
+            assertThat(metadata.isValid()).isTrue();
+
+            data.reconnect();
+
+            assertThat(data.isValid()).isTrue();
+            assertThat(metadata.isValid()).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("dbz#1942")
+    void shouldValidateLogPosition() throws Exception {
+        try (SqlServerConnection connection = TestHelper.adminConnection()) {
+            connection.connect();
+            connection.execute("CREATE DATABASE testDB1");
+            try {
+                connection.execute("USE testDB1");
+                // NOTE: you cannot enable CDC on master
+                TestHelper.enableDbCdc(connection, "testDB1");
+
+                // create table if exists
+                String sql = "IF EXISTS (select 1 from sys.objects where name = 'testTable' and type = 'u')\n"
+                        + "DROP TABLE testTable\n"
+                        + "CREATE TABLE testTable (ID int not null identity(1, 1) primary key, NUMBER int, TEXT text)";
+                connection.execute(sql);
+
+                // then enable CDC and wrapper functions
+                TestHelper.enableTableCdc(connection, "testTable");
+                // insert some data
+
+                connection.execute("INSERT INTO testTable (NUMBER, TEXT) values (1, 'aaa')");
+
+                // and issue a test call to a CDC wrapper function
+                Thread.sleep(5_000); // Need to wait to make sure the min_lsn is available
+                // Testing.Print.enable();
+
+                Properties configProps = new Properties();
+                configProps.setProperty(SqlServerConnectorConfig.SNAPSHOT_MODE_PROPERTY_NAME, SqlServerConnectorConfig.SnapshotMode.WHEN_NEEDED.getValue());
+                SqlServerConnectorConfig connectorConfig = new SqlServerConnectorConfig(Configuration.from(configProps));
+                boolean directMode = connectorConfig.getDataQueryMode() == SqlServerConnectorConfig.DataQueryMode.DIRECT;
+
+                // Query min LSN
+                final String[] minLsn = { null };
+                connection.query("select min(start_lsn) from [testDB1].cdc.change_tables",
+                        rs -> {
+                            while (rs.next()) {
+                                minLsn[0] = rs.getString(1);
+                                Testing.print("minLsn: " + minLsn[0]);
+                            }
+                        });
+
+                boolean validated = connection.validateLogPosition(
+                        new SqlServerPartition("server1", "testDB1"),
+                        new SqlServerOffsetContext(connectorConfig, TxLogPosition.valueOf(Lsn.valueOf(minLsn[0]), directMode ? -1 : null), SnapshotType.INITIAL, true),
+                        connectorConfig);
+
+                Testing.print("Valid log position: " + validated);
+
+                // The transaction log position must be valid if it is equal to minLsn,
+                assertThat(validated).isTrue();
+                Testing.Print.disable();
+            }
+            finally {
+                TestHelper.dropTestDatabase(connection, "testDB1");
+            }
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2986")
+    void shouldNotTreatNullStoredLsnAsAvailableInWhenNeededMode() throws Exception {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection connection = TestHelper.testConnection()) {
+            connection.execute("CREATE TABLE tablea (id int primary key, cola varchar(30))");
+            TestHelper.enableTableCdc(connection, "tablea");
+            TestHelper.waitForMaxLsnPastChangeTablesStartLsn(connection);
+
+            final SqlServerPartition partition = new SqlServerPartition("server1", TestHelper.TEST_DATABASE_1);
+
+            // A NULL offset in initial mode is still accepted, as before (DBZ-9212)
+            final SqlServerConnectorConfig initialConfig = new SqlServerConnectorConfig(Configuration.create()
+                    .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SqlServerConnectorConfig.SnapshotMode.INITIAL)
+                    .build());
+            initialConfig.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, initialConfig);
+            initialConfig.getServiceRegistry().registerServiceProvider(new SnapshotterServiceProvider());
+            final SqlServerOffsetContext initialOffset = new SqlServerOffsetContext(initialConfig, TxLogPosition.valueOf(Lsn.NULL, null),
+                    SnapshotType.INITIAL, true);
+            assertThat(connection.validateLogPosition(partition, initialOffset, initialConfig)).isTrue();
+
+            // In when_needed mode, a NULL offset can't prove that no CDC data was purged, so it must trigger a snapshot
+            final SqlServerConnectorConfig whenNeededConfig = new SqlServerConnectorConfig(Configuration.create()
+                    .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SqlServerConnectorConfig.SnapshotMode.WHEN_NEEDED)
+                    .build());
+            whenNeededConfig.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, whenNeededConfig);
+            whenNeededConfig.getServiceRegistry().registerServiceProvider(new SnapshotterServiceProvider());
+            final SqlServerOffsetContext whenNeededOffset = new SqlServerOffsetContext(whenNeededConfig, TxLogPosition.valueOf(Lsn.NULL, null),
+                    SnapshotType.INITIAL, true);
+            assertThat(connection.validateLogPosition(partition, whenNeededOffset, whenNeededConfig)).isFalse();
+
+            // A configuration_based snapshotter that snapshots on data errors must also trigger a snapshot
+            final SqlServerConnectorConfig snapshotOnDataErrorConfig = new SqlServerConnectorConfig(Configuration.create()
+                    .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SqlServerConnectorConfig.SnapshotMode.CONFIGURATION_BASED)
+                    .with(CommonConnectorConfig.SNAPSHOT_MODE_CONFIGURATION_BASED_SNAPSHOT_ON_DATA_ERROR, true)
+                    .build());
+            snapshotOnDataErrorConfig.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, snapshotOnDataErrorConfig);
+            snapshotOnDataErrorConfig.getServiceRegistry().registerServiceProvider(new SnapshotterServiceProvider());
+            final SqlServerOffsetContext snapshotOnDataErrorOffset = new SqlServerOffsetContext(snapshotOnDataErrorConfig,
+                    TxLogPosition.valueOf(Lsn.NULL, null), SnapshotType.INITIAL, true);
+            assertThat(connection.validateLogPosition(partition, snapshotOnDataErrorOffset, snapshotOnDataErrorConfig)).isFalse();
+
+            // A configuration_based snapshotter that doesn't snapshot on data errors still accepts the NULL offset
+            final SqlServerConnectorConfig noSnapshotOnDataErrorConfig = new SqlServerConnectorConfig(Configuration.create()
+                    .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SqlServerConnectorConfig.SnapshotMode.CONFIGURATION_BASED)
+                    .with(CommonConnectorConfig.SNAPSHOT_MODE_CONFIGURATION_BASED_SNAPSHOT_ON_DATA_ERROR, false)
+                    .build());
+            noSnapshotOnDataErrorConfig.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, noSnapshotOnDataErrorConfig);
+            noSnapshotOnDataErrorConfig.getServiceRegistry().registerServiceProvider(new SnapshotterServiceProvider());
+            final SqlServerOffsetContext noSnapshotOnDataErrorOffset = new SqlServerOffsetContext(noSnapshotOnDataErrorConfig,
+                    TxLogPosition.valueOf(Lsn.NULL, null), SnapshotType.INITIAL, true);
+            assertThat(connection.validateLogPosition(partition, noSnapshotOnDataErrorOffset, noSnapshotOnDataErrorConfig)).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2986")
+    void shouldReturnMaxStartLsnOfChangeTables() throws Exception {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection connection = TestHelper.testConnection()) {
+            assertThat(connection.getMaxStartLsnOfChangeTables(TestHelper.TEST_DATABASE_1).isAvailable()).isFalse();
+
+            connection.execute(
+                    "CREATE TABLE tablea (id int primary key, cola varchar(30))",
+                    "CREATE TABLE tableb (id int primary key, colb varchar(30))");
+            TestHelper.enableTableCdc(connection, "tablea");
+            TestHelper.enableTableCdc(connection, "tableb");
+
+            // Re-create a capture instance so that the change tables have different start LSNs
+            TestHelper.disableTableCdc(connection, "tablea");
+            TestHelper.enableTableCdc(connection, "tablea");
+            TestHelper.waitForMaxLsnPastChangeTablesStartLsn(connection);
+
+            final List<Lsn> startLsns = connection.queryAndMap(
+                    "SELECT start_lsn FROM [" + TestHelper.TEST_DATABASE_1 + "].cdc.change_tables",
+                    rs -> {
+                        final List<Lsn> lsns = new ArrayList<>();
+                        while (rs.next()) {
+                            lsns.add(Lsn.valueOf(rs.getBytes(1)));
+                        }
+                        return lsns;
+                    });
+            assertThat(startLsns).hasSize(2).allMatch(Lsn::isAvailable);
+
+            final Lsn maxStartLsn = connection.getMaxStartLsnOfChangeTables(TestHelper.TEST_DATABASE_1);
+            assertThat(maxStartLsn).isEqualTo(startLsns.stream().max(Lsn::compareTo).orElseThrow());
+
+            // An offset built from the max start LSN must be considered available
+            final SqlServerConnectorConfig config = new SqlServerConnectorConfig(Configuration.create()
+                    .with(SqlServerConnectorConfig.SNAPSHOT_MODE, SqlServerConnectorConfig.SnapshotMode.WHEN_NEEDED)
+                    .build());
+            final SqlServerOffsetContext offset = new SqlServerOffsetContext(config, TxLogPosition.valueOf(maxStartLsn, null), SnapshotType.INITIAL, true);
+            assertThat(connection.validateLogPosition(new SqlServerPartition("server1", TestHelper.TEST_DATABASE_1), offset, config)).isTrue();
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2334")
+    void shouldNotBlockWhenLsnTimeMappingIsLocked() throws Exception {
+        TestHelper.createTestDatabase();
+        try (SqlServerConnection admin = TestHelper.adminConnection()) {
+            admin.connect();
+            admin.execute("USE " + TestHelper.TEST_DATABASE_1);
+            admin.execute("CREATE TABLE testTable (ID int not null identity(1, 1) primary key, NUMBER int, TEXT varchar(50))");
+            TestHelper.enableTableCdc(admin, "testTable");
+            admin.execute("INSERT INTO testTable (NUMBER, TEXT) values (1, 'aaa')");
+            TestHelper.waitForCdcRecord(admin, "testTable", rs -> rs.getInt("NUMBER") == 1);
+        }
+
+        try (SqlServerConnection locker = TestHelper.adminConnection();
+                SqlServerConnection reader = TestHelper.adminConnection()) {
+            locker.connect();
+            locker.execute("USE " + TestHelper.TEST_DATABASE_1);
+            locker.setAutoCommit(false);
+            locker.executeWithoutCommitting("SELECT TOP(0) * FROM cdc.lsn_time_mapping WITH (TABLOCKX)");
+
+            try {
+                reader.connect();
+                reader.execute("USE " + TestHelper.TEST_DATABASE_1);
+                reader.execute("SET LOCK_TIMEOUT 2000");
+
+                // Prove the lock bites (negative control)
+                assertThatThrownBy(() -> reader.execute("SELECT COUNT(*) FROM cdc.lsn_time_mapping"))
+                        .isInstanceOf(SQLException.class)
+                        .hasMessageContaining("Lock request time out period exceeded");
+
+                // Assert the hinted paths don't block
+                final Lsn maxLsn = reader.getMaxTransactionLsn(TestHelper.TEST_DATABASE_1);
+                assertThat(maxLsn).isNotNull();
+                assertThat(maxLsn.isAvailable()).isTrue();
+
+                final Lsn nthLsnBeginning = reader.getNthTransactionLsnFromBeginning(TestHelper.TEST_DATABASE_1, 1);
+                assertThat(nthLsnBeginning).isNotNull();
+                assertThat(nthLsnBeginning.isAvailable()).isTrue();
+
+                final Lsn nthLsnLast = reader.getNthTransactionLsnFromLast(TestHelper.TEST_DATABASE_1, Lsn.valueOf(new byte[10]), 1);
+                assertThat(nthLsnLast).isNotNull();
+                assertThat(nthLsnLast.isAvailable()).isTrue();
+            }
+            finally {
+                try {
+                    locker.rollback();
+                }
+                catch (SQLException e) {
+                    // Ignore during cleanup
+                }
+            }
+        }
+    }
+
+    private static int currentSpid(SqlServerConnection connection) throws SQLException {
+        return connection.queryAndMap("SELECT @@SPID", rs -> {
+            rs.next();
+            return rs.getInt(1);
+        });
     }
 
     private long toMillis(OffsetDateTime datetime) {

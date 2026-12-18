@@ -6,13 +6,13 @@
 package io.debezium.engine.source;
 
 import java.util.Map;
-
-import org.apache.kafka.connect.storage.OffsetStorageReader;
-import org.apache.kafka.connect.storage.OffsetStorageWriter;
+import java.util.concurrent.locks.Lock;
 
 import io.debezium.common.annotation.Incubating;
 import io.debezium.embedded.Transformations;
 import io.debezium.engine.spi.OffsetCommitPolicy;
+import io.debezium.spi.storage.OffsetStorageReader;
+import io.debezium.spi.storage.OffsetStorageWriter;
 import io.debezium.util.Clock;
 
 /**
@@ -38,6 +38,11 @@ public interface DebeziumSourceTaskContext {
     OffsetStorageWriter offsetStorageWriter();
 
     /**
+     * Gets the lock used to ensure that offset commits on {@link #offsetStorageWriter()} are serialized.
+     */
+    Lock offsetCommitLock();
+
+    /**
      * Gets the {@link OffsetCommitPolicy} for this task.
      */
     OffsetCommitPolicy offsetCommitPolicy();
@@ -51,4 +56,9 @@ public interface DebeziumSourceTaskContext {
      * Gets the transformations which the task should apply to source events before passing them to the consumer.
      */
     Transformations transformations();
+
+    /**
+     * Gets the {@link EngineTaskId} of this SourceTask.
+     */
+    EngineTaskId connectorTaskId();
 }

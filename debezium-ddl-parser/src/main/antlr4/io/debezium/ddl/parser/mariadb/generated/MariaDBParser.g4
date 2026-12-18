@@ -668,7 +668,9 @@ partitionOption
 //    Alter statements
 
 alterDatabase
-    : ALTER dbFormat = (DATABASE | SCHEMA) uid? createDatabaseOption+      # alterSimpleDatabase
+    // Options without a database name come first: DEFAULT is also allowed as an identifier, so with
+    // "uid?" first, 'ALTER DATABASE DEFAULT CHARSET x' would take DEFAULT as the database name.
+    : ALTER dbFormat = (DATABASE | SCHEMA) (createDatabaseOption+ | uid createDatabaseOption+) # alterSimpleDatabase
     | ALTER dbFormat = (DATABASE | SCHEMA) uid UPGRADE DATA DIRECTORY NAME # alterUpgradeName
     ;
 
@@ -738,7 +740,7 @@ alterSpecification
     indexName = uid? indexColumnNames referenceDefinition                    # alterByAddForeignKey
     | ADD (CONSTRAINT name = uid?)? CHECK '(' expression ')'                 # alterByAddCheckTableConstraint
     | ALGORITHM '='? algType = (DEFAULT | INSTANT | INPLACE | COPY | NOCOPY) # alterBySetAlgorithm
-    | ALTER COLUMN? uid (SET DEFAULT defaultValue | DROP DEFAULT)            # alterByChangeDefault
+    | ALTER COLUMN? ifExists? uid (SET DEFAULT defaultValue | DROP DEFAULT)  # alterByChangeDefault // here ifExists is MariaDB-specific only
     | CHANGE COLUMN? ifExists? oldColumn = uid // here ifExists is MariaDB-specific only
     newColumn = uid columnDefinition (FIRST | AFTER afterColumn = uid)? # alterByChangeColumn
     | RENAME COLUMN ifExists? oldColumn = uid TO newColumn = uid        # alterByRenameColumn

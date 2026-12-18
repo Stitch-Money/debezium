@@ -31,11 +31,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -45,6 +47,7 @@ import java.util.stream.Collectors;
 
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.storage.FileOffsetBackingStore;
@@ -63,10 +66,12 @@ import org.slf4j.LoggerFactory;
 
 import io.debezium.DebeziumException;
 import io.debezium.config.CommonConnectorConfig;
+import io.debezium.config.CommonConnectorConfig.EventConvertingFailureHandlingMode;
 import io.debezium.config.Configuration;
 import io.debezium.connector.SnapshotType;
 import io.debezium.connector.oracle.OracleConnectorConfig.ConnectorAdapter;
 import io.debezium.connector.oracle.OracleConnectorConfig.LogMiningStrategy;
+import io.debezium.connector.oracle.OracleConnectorConfig.SnapshotLockingMode;
 import io.debezium.connector.oracle.OracleConnectorConfig.SnapshotMode;
 import io.debezium.connector.oracle.OracleConnectorConfig.TransactionSnapshotBoundaryMode;
 import io.debezium.connector.oracle.junit.SkipOnDatabaseOption;
@@ -95,7 +100,10 @@ import io.debezium.junit.Flaky;
 import io.debezium.junit.logging.LogInterceptor;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
+import io.debezium.relational.TableSchemaBuilder;
 import io.debezium.relational.history.MemorySchemaHistory;
+import io.debezium.spi.converter.CustomConverter;
+import io.debezium.spi.converter.RelationalColumn;
 import io.debezium.storage.file.history.FileSchemaHistory;
 import io.debezium.util.Strings;
 import io.debezium.util.Testing;
@@ -583,6 +591,9 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
         List<SourceRecord> testTableRecords = records.recordsForTopic("server1.DEBEZIUM.CUSTOMER");
         assertThat(testTableRecords).hasSize(expectedRecordCount);
 
+        // Make sure streaming has fully started before stopping, so the restart resumes from a streaming offset
+        waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
         stopConnector();
 
         connection.setAutoCommit(false);
@@ -598,6 +609,8 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             Testing.print("=== Starting connector second time ===");
             start(OracleConnector.class, config);
             assertConnectorIsRunning();
+
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
 
             assertTxBatch(config, expectedRecordCount, 100);
             sendTxBatch(config, expectedRecordCount, 200);
@@ -796,43 +809,42 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
                 .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ800B")
                 .build();
 
-        start(OracleConnector.class, config);
-        assertConnectorIsRunning();
+        try {
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
 
-        waitForSnapshotToBeCompleted(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
 
-        connection.execute("CREATE TABLE debezium.dbz800a (id NUMBER(9) NOT NULL, aaa VARCHAR2(100), PRIMARY KEY (id) )");
-        connection.execute("CREATE TABLE debezium.dbz800b (id NUMBER(9) NOT NULL, bbb VARCHAR2(100), PRIMARY KEY (id) )");
-        connection.execute("INSERT INTO debezium.dbz800a VALUES (1, 'AAA')");
-        connection.execute("INSERT INTO debezium.dbz800b VALUES (2, 'BBB')");
-        connection.execute("COMMIT");
+            connection.execute("CREATE TABLE debezium.dbz800a (id NUMBER(9) NOT NULL, aaa VARCHAR2(100), PRIMARY KEY (id) )");
+            connection.execute("CREATE TABLE debezium.dbz800b (id NUMBER(9) NOT NULL, bbb VARCHAR2(100), PRIMARY KEY (id) )");
+            connection.execute("INSERT INTO debezium.dbz800a VALUES (1, 'AAA')");
+            connection.execute("INSERT INTO debezium.dbz800b VALUES (2, 'BBB')");
+            connection.execute("COMMIT");
 
-        // The number of heartbeat events may vary depending on how fast the events are seen in
-        // LogMiner, so to compensate for the varied number of heartbeats that might be emitted
-        // the following waits until we have seen the DBZ800B event before returning.
-        final AtomicReference<SourceRecords> records = new AtomicReference<>();
-        Awaitility.await()
-                .atMost(Duration.ofSeconds(60))
-                .until(() -> {
-                    if (records.get() == null) {
-                        records.set(consumeRecordsByTopic(1));
-                    }
-                    else {
-                        consumeRecordsByTopic(1).allRecordsInOrder().forEach(records.get()::add);
-                    }
-                    return records.get().recordsForTopic("server1.DEBEZIUM.DBZ800B") != null;
-                });
+            // The number of heartbeat events may vary depending on how fast the events are seen in
+            // LogMiner, so to compensate for the varied number of heartbeats that might be emitted
+            // the following consumes until we have seen the DBZ800B event. Because heartbeats keep
+            // arriving, the consumption is bounded by an overall wait time instead of empty polls.
+            final Duration maxWait = Duration.ofSeconds((long) TestHelper.defaultMessageConsumerPollTimeout() * waitTimeForRecordsAfterNulls());
+            final SourceRecords records = consumeRecordsByTopicUntil(
+                    (recordsConsumed, record) -> "server1.DEBEZIUM.DBZ800B".equals(record.topic()),
+                    maxWait);
 
-        List<SourceRecord> heartbeats = records.get().recordsForTopic("__debezium-heartbeat.server1");
-        List<SourceRecord> tableA = records.get().recordsForTopic("server1.DEBEZIUM.DBZ800A");
-        List<SourceRecord> tableB = records.get().recordsForTopic("server1.DEBEZIUM.DBZ800B");
+            List<SourceRecord> heartbeats = records.recordsForTopic("__debezium-heartbeat.server1");
+            List<SourceRecord> tableA = records.recordsForTopic("server1.DEBEZIUM.DBZ800A");
+            List<SourceRecord> tableB = records.recordsForTopic("server1.DEBEZIUM.DBZ800B");
 
-        // there should be at least one heartbeat, no events for DBZ800A and one for DBZ800B
-        assertThat(heartbeats).isNotEmpty();
-        assertThat(tableA).isNull();
-        assertThat(tableB).hasSize(1);
+            // there should be at least one heartbeat, no events for DBZ800A and one for DBZ800B
+            assertThat(heartbeats).isNotEmpty();
+            assertThat(tableA).isNull();
+            assertThat(tableB).hasSize(1);
 
-        VerifyRecord.isValidInsert(tableB.get(0), "ID", 2);
+            VerifyRecord.isValidInsert(tableB.get(0), "ID", 2);
+        }
+        finally {
+            TestHelper.dropTable(connection, "debezium.dbz800a");
+            TestHelper.dropTable(connection, "debezium.dbz800b");
+        }
     }
 
     @Test
@@ -1123,6 +1135,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
         }
     }
 
+    @Test
     @FixFor("DBZ-1539")
     public void shouldHandleIntervalTypesAsInt64() throws Exception {
         // Drop table if it exists
@@ -1176,7 +1189,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             assertThat(after.getInt64("INTYM")).isEqualTo(63115200000000L);
             assertThat(after.getInt64("INTYM2")).isEqualTo(17524987200000000L);
             assertThat(after.getInt64("INTDS")).isEqualTo(259200000000L);
-            assertThat(after.getInt64("INTDS2")).isEqualTo(9627503444333L);
+            assertThat(after.getInt64("INTDS2")).isEqualTo(9626948555444L);
 
             after = ((Struct) records.get(1).value()).getStruct(AFTER);
             assertThat(after.getInt64("INTYM")).isEqualTo(0L);
@@ -1207,7 +1220,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             assertThat(after.getInt64("INTYM")).isEqualTo(63115200000000L);
             assertThat(after.getInt64("INTYM2")).isEqualTo(17524987200000000L);
             assertThat(after.getInt64("INTDS")).isEqualTo(259200000000L);
-            assertThat(after.getInt64("INTDS2")).isEqualTo(9627503444333L);
+            assertThat(after.getInt64("INTDS2")).isEqualTo(9626948555444L);
 
             after = ((Struct) records.get(1).value()).getStruct(AFTER);
             assertThat(after.get("ID")).isEqualTo(4);
@@ -1283,7 +1296,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             assertThat(after.getString("INTYM")).isEqualTo("P2Y0M0DT0H0M0S");
             assertThat(after.getString("INTYM2")).isEqualTo("P555Y4M0DT0H0M0S");
             assertThat(after.getString("INTDS")).isEqualTo("P0Y0M3DT0H0M0S");
-            assertThat(after.getString("INTDS2")).isEqualTo("P0Y0M111DT10H9M563.444333S");
+            assertThat(after.getString("INTDS2")).isEqualTo("P0Y0M111DT10H9M8.555444333S");
 
             after = ((Struct) records.get(1).value()).getStruct(AFTER);
             assertThat(after.get("ID")).isEqualTo(2);
@@ -1326,7 +1339,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             assertThat(after.getString("INTYM")).isEqualTo("P2Y0M0DT0H0M0S");
             assertThat(after.getString("INTYM2")).isEqualTo("P555Y4M0DT0H0M0S");
             assertThat(after.getString("INTDS")).isEqualTo("P0Y0M3DT0H0M0S");
-            assertThat(after.getString("INTDS2")).isEqualTo("P0Y0M111DT10H9M563.444333S");
+            assertThat(after.getString("INTDS2")).isEqualTo("P0Y0M111DT10H9M8.555444333S");
 
             after = ((Struct) records.get(1).value()).getStruct(AFTER);
             assertThat(after.get("ID")).isEqualTo(5);
@@ -2267,15 +2280,25 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
                 connection.executeWithoutCommitting("COMMIT");
             }
 
-            SourceRecords records = consumeRecordsByTopic(1);
-            assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ3322")).hasSize(1);
+            // A separate, committed sentinel transaction guarantees that, once it has been received, any
+            // event for the rolled back insert would already have been emitted ahead of it.
+            connection.execute("INSERT INTO dbz3322 (id,data) values (2, 'Sentinel')");
 
-            final Struct after = (((Struct) records.recordsForTopic("server1.DEBEZIUM.DBZ3322").get(0).value()).getStruct("after"));
+            SourceRecords records = consumeRecordsByTopic(2);
+            final List<SourceRecord> tableRecords = records.recordsForTopic("server1.DEBEZIUM.DBZ3322");
+            assertThat(tableRecords).hasSize(2);
+
+            VerifyRecord.isValidInsert(tableRecords.get(0), "ID", 1);
+            Struct after = (((Struct) tableRecords.get(0).value()).getStruct("after"));
             assertThat(after.get("ID")).isEqualTo(1);
             assertThat(after.get("DATA")).isEqualTo("Test1");
 
-            assertNoRecordsToConsume();
+            VerifyRecord.isValidInsert(tableRecords.get(1), "ID", 2);
+            after = (((Struct) tableRecords.get(1).value()).getStruct("after"));
+            assertThat(after.get("ID")).isEqualTo(2);
+            assertThat(after.get("DATA")).isEqualTo("Sentinel");
 
+            assertNoRecordsToConsume();
         }
         finally {
             TestHelper.dropTable(connection, "dbz3322");
@@ -2380,15 +2403,23 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
                 connection3.commit();
             }
 
-            final SourceRecords sourceRecords = consumeRecordsByTopic(3);
+            // A separate, committed sentinel transaction guarantees that, once it has been received, any
+            // event for the rolled back inserts would already have been emitted ahead of it.
+            connection.execute("INSERT INTO dbz5090 (id,data) values (4,'Sentinel')");
+
+            final SourceRecords sourceRecords = consumeRecordsByTopic(4);
             List<SourceRecord> records = sourceRecords.recordsForTopic("server1.DEBEZIUM.DBZ5090");
-            assertThat(records).hasSize(3);
+            assertThat(records).hasSize(4);
 
             VerifyRecord.isValidInsert(records.get(0), "ID", 1);
 
             final Struct after = (((Struct) records.get(0).value()).getStruct("after"));
             assertThat(after.get("ID")).isEqualTo(1);
             assertThat(after.get("DATA")).isEqualTo("Test1");
+
+            // Only the sessions' non-conflicting inserts and the sentinel follow, none of the rolled back rows
+            assertThat(records.stream().map(r -> ((Struct) r.value()).getStruct("after").get("DATA")))
+                    .containsExactly("Test1", "Test2", "Test3", "Sentinel");
 
             assertNoRecordsToConsume();
         }
@@ -2627,7 +2658,7 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
-    @FixFor("DBZ-3898")
+    @FixFor({ "DBZ-3898", "debezium/dbz#3124" })
     @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Tests specific LogMiner features")
     @SkipOnDatabaseOption(value = "Real Application Clusters", enabled = true, reason = "Performance w/CATALOG_IN_REDO on Oracle RAC")
     public void shouldIgnoreAllTablesInExcludedSchemas() throws Exception {
@@ -2651,7 +2682,9 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
 
             final Scn scnAfterInsert = TestHelper.getCurrentScn();
 
-            SourceRecords records = consumeRecordsByTopic(1);
+            // The first CATALOG_IN_REDO mining iteration can take more than a minute on slow
+            // environments, so allow up to ~3 minutes of empty polls before giving up.
+            SourceRecords records = consumeRecordsByTopic(1, 18);
             assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ3898")).hasSize(1);
 
             // Wait for the connector to advance beyond the current SCN after the INSERT.
@@ -2665,11 +2698,13 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
-    @FixFor({ "DBZ-3712", "DBZ-4879" })
+    @FixFor({ "DBZ-3712", "DBZ-4879", "debezium/dbz#2296" })
     @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Tests archive log support for LogMiner only")
     public void shouldStartWithArchiveLogOnlyModeAndStreamWhenRecordsBecomeAvailable() throws Exception {
         TestHelper.dropTable(connection, "dbz3712");
         try {
+            final LogInterceptor logInterceptor = TestHelper.getAbstractEventProcessorLogInterceptor();
+
             connection.execute("CREATE TABLE dbz3712 (id number(9,0), data varchar2(50))");
             TestHelper.streamTable(connection, "dbz3712");
 
@@ -2688,10 +2723,16 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             waitForAvailableRecords(waitTimeForRecords(), TimeUnit.SECONDS);
             assertNoRecordsToConsume();
 
+            Awaitility.await().atMost(Duration.ofMinutes(1))
+                    .until(() -> logInterceptor.containsMessage("is not yet in archive logs, waiting for log switch."));
+
             // We will insert a new record but this record won't be emitted right away and will
             // require that a log switch happen so that it can be emitted.
             connection.execute("INSERT INTO dbz3712 (id,data) values (1, 'Test')");
             waitForLogSwitchOrForceOneAfterTimeout();
+
+            Awaitility.await().atMost(Duration.ofMinutes(1))
+                    .until(() -> logInterceptor.containsMessage("is now available in archive logs, log mining session resumed."));
 
             // We should now be able to consume a record
             SourceRecords records = consumeRecordsByTopic(1);
@@ -3574,6 +3615,82 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
     }
 
     @Test
+    @FixFor("debezium/dbz#2779")
+    @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only applies to LogMiner")
+    public void shouldCaptureTransactionInProgressDuringSnapshotAfterRestart() throws Exception {
+        TestHelper.dropTable(connection, "dbz2779");
+        try (OracleConnection otherConnection = TestHelper.testConnection()) {
+            connection.execute("CREATE TABLE dbz2779 (id numeric(9,0) primary key, data varchar2(50))");
+            TestHelper.streamTable(connection, "dbz2779");
+
+            // In progress when the snapshot is taken, so it can only be captured by streaming.
+            connection.executeWithoutCommitting("INSERT INTO dbz2779 (id,data) values (1, 'in progress at snapshot')");
+
+            final Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ2779")
+                    .with(OracleConnectorConfig.LOG_MINING_TRANSACTION_SNAPSHOT_BOUNDARY_MODE, TransactionSnapshotBoundaryMode.ALL)
+                    .build();
+            // Heartbeats flush the offsets while no captured transaction commits.
+            final Configuration heartbeatConfig = config.edit().with(Heartbeat.HEARTBEAT_INTERVAL, 1000).build();
+            final Map<String, String> partition = new OraclePartition(TestHelper.SERVER_NAME, TestHelper.DATABASE).getSourcePartition();
+            final String topicName = "server1.DEBEZIUM.DBZ2779";
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            // Committed while the in-progress transaction is still open, so that a streaming offset is stored.
+            otherConnection.execute("INSERT INTO dbz2779 (id,data) values (2, 'committed after snapshot')");
+            assertThat(consumeRecordsUntilId(topicName, 2)).hasSize(1);
+
+            stopConnector();
+
+            // The in-progress transaction keeps the offset SCN below the snapshot SCN, so the streaming offset
+            // must still carry the transactions that were in progress when the snapshot was taken.
+            final Map<String, Object> streamingOffset = readLastCommittedOffset(config, partition);
+            final Scn snapshotScn = OracleOffsetContext.loadSnapshotScn(streamingOffset);
+            assertThat(OracleOffsetContext.getScnFromOffsetMapByKey(streamingOffset, SourceInfo.SCN_KEY)).isLessThan(snapshotScn);
+            assertThat(OracleOffsetContext.loadSnapshotPendingTransactions(streamingOffset)).isNotEmpty();
+
+            start(OracleConnector.class, heartbeatConfig);
+            assertConnectorIsRunning();
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            // The insert precedes the snapshot SCN and is mined again after the restart. It must be emitted.
+            connection.commit();
+            final List<SourceRecord> records = consumeRecordsUntilId(topicName, 1);
+            assertThat(records).hasSize(1);
+            assertThat(((Struct) records.get(0).value()).getString("op")).isEqualTo(Envelope.Operation.CREATE.code());
+
+            // Once the in-progress transaction has committed, the offset SCN reaches the snapshot SCN and the
+            // transactions are no longer stored.
+            Awaitility.await().atMost(Duration.ofMinutes(2)).until(() -> {
+                final Map<String, Object> committedOffset = readLastCommittedOffset(config, partition);
+                return committedOffset != null
+                        && OracleOffsetContext.getScnFromOffsetMapByKey(committedOffset, SourceInfo.SCN_KEY).compareTo(snapshotScn) >= 0
+                        && !committedOffset.containsKey(OracleOffsetContext.SNAPSHOT_PENDING_TRANSACTIONS_KEY);
+            });
+        }
+        finally {
+            stopConnector();
+            TestHelper.dropTable(connection, "dbz2779");
+        }
+    }
+
+    /**
+     * Consumes records until the record for the given identifier arrives on the topic.
+     *
+     * @return the records consumed from the topic, ignoring other topics such as heartbeats
+     */
+    private List<SourceRecord> consumeRecordsUntilId(String topicName, int id) throws InterruptedException {
+        final SourceRecords records = consumeRecordsByTopicUntil((count, record) -> topicName.equals(record.topic())
+                && ((Struct) record.value()).getStruct(AFTER) != null
+                && ((Struct) record.value()).getStruct(AFTER).getInt32("ID") == id);
+        final List<SourceRecord> topicRecords = records.recordsForTopic(topicName);
+        return topicRecords == null ? List.of() : topicRecords;
+    }
+
+    @Test
     @FixFor("DBZ-4842")
     @SkipWhenAdapterNameIsNot(value = SkipWhenAdapterNameIsNot.AdapterName.ANY_LOGMINER, reason = "Only applies to LogMiner")
     @SkipWhenLogMiningStrategyIs(value = SkipWhenLogMiningStrategyIs.Strategy.HYBRID, reason = "Hybrid strategy now detects and handles this use case")
@@ -4037,11 +4154,12 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
 
             waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
 
-            Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> {
-                final SourceRecords records = consumeRecordsByTopic(1);
-                final List<SourceRecord> heartbeatRecords = records.recordsForTopic("server1.DEBEZIUM.HEARTBEAT");
-                return heartbeatRecords != null && !heartbeatRecords.isEmpty();
-            });
+            // Heartbeats keep arriving, so consumption is bounded by an overall wait time instead of empty polls
+            final Duration maxWait = Duration.ofSeconds((long) TestHelper.defaultMessageConsumerPollTimeout() * waitTimeForRecordsAfterNulls());
+            final SourceRecords records = consumeRecordsByTopicUntil(
+                    (recordsConsumed, record) -> "server1.DEBEZIUM.HEARTBEAT".equals(record.topic()),
+                    maxWait);
+            assertThat(records.recordsForTopic("server1.DEBEZIUM.HEARTBEAT")).isNotEmpty();
 
             // stop connector and clean-up any potential residual heartbeat events
             stopConnector((success) -> {
@@ -5478,9 +5596,6 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             Configuration config = TestHelper.defaultConfig()
                     .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ6660")
                     .with(OracleConnectorConfig.LOG_MINING_MAX_SCN_DEVIATION_MS, deviationMs.toString())
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_MAX, "100")
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_DEFAULT, "100")
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_MIN, "100")
                     .build();
 
             final LogInterceptor sourceLogging = new LogInterceptor(AbstractLogMinerStreamingChangeEventSource.class);
@@ -5551,9 +5666,6 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
             Configuration config = TestHelper.defaultConfig()
                     .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ6660")
                     .with(OracleConnectorConfig.LOG_MINING_MAX_SCN_DEVIATION_MS, deviationMs.toString())
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_MAX, "100")
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_DEFAULT, "100")
-                    .with(OracleConnectorConfig.LOG_MINING_BATCH_SIZE_MIN, "100")
                     .build();
 
             final LogInterceptor sourceLogging = new LogInterceptor(BufferedLogMinerStreamingChangeEventSource.class);
@@ -6264,6 +6376,304 @@ public class OracleConnectorIT extends AbstractAsyncEngineConnectorTest {
         }
         finally {
             TestHelper.dropTable(connection, "dbz9660");
+        }
+    }
+
+    @Test
+    @FixFor("dbz#1508")
+    public void shouldFailWhenConverterThrowsExceptionForValue() throws Exception {
+        TestHelper.dropTable(connection, "dbz1508");
+        try {
+            connection.execute("CREATE TABLE dbz1508 (id numeric(9,0) primary key, data varchar2(50))");
+            TestHelper.streamTable(connection, "dbz1508");
+
+            LogInterceptor logInterceptor = new LogInterceptor(TableSchemaBuilder.class);
+
+            // Intentionally test that if the converter failure handling is set to FAIL, the connector
+            // will fail and not emit any messages.
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ1508")
+                    .with(OracleConnectorConfig.EVENT_CONVERTING_FAILURE_HANDLING_MODE, EventConvertingFailureHandlingMode.FAIL)
+                    .with("converters", "fail-error")
+                    .with("fail-error.type", ErrorCausingCustomConverter.class.getName())
+                    .build();
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            connection.executeWithoutCommitting("INSERT INTO dbz1508 (id,data) values (1, 'test')");
+            connection.executeWithoutCommitting("INSERT INTO dbz1508 (id,data) values (2, 'test')");
+            connection.commit();
+
+            Awaitility.await()
+                    .atMost(waitTimeForRecords(), TimeUnit.MINUTES)
+                    .until(() -> logInterceptor.containsErrorMessage(
+                            "Failed to properly convert data value for '%s.DEBEZIUM.DBZ1508.DATA' of type VARCHAR2".formatted(
+                                    TestHelper.getDatabaseName())));
+
+            assertNoRecordsToConsume();
+            waitForEngineShutdown();
+        }
+        finally {
+            TestHelper.dropTable(connection, "dbz1508");
+        }
+    }
+
+    @Test
+    @FixFor("dbz#1676")
+    public void testOracleRowArchivalColumnAtEndOfTable() throws Exception {
+        TestHelper.dropTable(connection, "dbz1676");
+        try {
+            connection.execute("""
+                    CREATE TABLE dbz1676 (
+                        LAST_NAME VARCHAR2(50),
+                        FIRST_NAME VARCHAR2(50),
+                        AGE NUMBER,
+                        ADDRESS VARCHAR2(256),
+                        EMAIL VARCHAR(256),
+                        UPDATED_AT TIMESTAMP(6),
+                        USER_ID NUMBER(9,0),
+                        PRIMARY KEY (USER_ID))
+                    """);
+            // This adds the ORA_ARCHIVE_STATE column and SYS_NC00009$ raw column (both hidden)
+            connection.execute("ALTER TABLE dbz1676 row archival");
+            TestHelper.streamTable(connection, "dbz1676");
+
+            connection.execute("INSERT INTO dbz1676 values ('doe','john',21,'123 Main St', 'john@doe.com', sysdate, 1)");
+
+            final Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM.DBZ1676")
+                    .build();
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            connection.execute("INSERT INTO dbz1676 values ('doe','jane',21,'987 Main St', 'jane@doe.com', sysdate, 2)");
+
+            SourceRecords allRecords = consumeRecordsByTopic(2);
+
+            List<SourceRecord> records = allRecords.recordsForTopic("server1.DEBEZIUM.DBZ1676");
+            assertThat(records).hasSize(2);
+
+            SourceRecord record = records.get(0);
+            assertThat(getAfter(record).get("USER_ID")).isEqualTo(1);
+            assertThat(getAfter(record).schema().fields()).hasSize(7);
+            assertThat(getAfter(record).schema().field(OracleDatabaseSchema.ROW_ARCHIVAL_COLUMN_NAME)).isNull();
+
+            record = records.get(1);
+            assertThat(getAfter(record).get("USER_ID")).isEqualTo(2);
+            assertThat(getAfter(record).schema().fields()).hasSize(7);
+            assertThat(getAfter(record).schema().field(OracleDatabaseSchema.ROW_ARCHIVAL_COLUMN_NAME)).isNull();
+        }
+        finally {
+            TestHelper.dropTable(connection, "dbz1676");
+        }
+    }
+
+    @Test
+    @FixFor("dbz#1676")
+    public void testOracleRowArchivalColumnInMiddleOfTable() throws Exception {
+        TestHelper.dropTable(connection, "dbz1676");
+        try {
+            connection.execute("""
+                    CREATE TABLE dbz1676 (
+                        LAST_NAME VARCHAR2(50),
+                        FIRST_NAME VARCHAR2(50),
+                        AGE NUMBER,
+                        ADDRESS VARCHAR2(256),
+                        EMAIL VARCHAR(256),
+                        UPDATED_AT TIMESTAMP(6),
+                        USER_ID NUMBER(9,0),
+                        PRIMARY KEY (USER_ID))
+                    """);
+            // This adds the ORA_ARCHIVE_STATE column and SYS_NC00009$ raw column (both hidden)
+            connection.execute("ALTER TABLE dbz1676 row archival");
+            connection.execute("ALTER TABLE dbz1676 add preferred_name varchar2(100)");
+            TestHelper.streamTable(connection, "dbz1676");
+
+            connection.execute("INSERT INTO dbz1676 values ('doe','john',21,'123 Main St', 'john@doe.com', sysdate, 1, 'john')");
+
+            final Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM.DBZ1676")
+                    .build();
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            connection.execute("INSERT INTO dbz1676 values ('doe','jane',21,'987 Main St', 'jane@doe.com', sysdate, 2, 'jane')");
+
+            SourceRecords allRecords = consumeRecordsByTopic(2);
+
+            List<SourceRecord> records = allRecords.recordsForTopic("server1.DEBEZIUM.DBZ1676");
+            assertThat(records).hasSize(2);
+
+            SourceRecord record = records.get(0);
+            assertThat(getAfter(record).get("USER_ID")).isEqualTo(1);
+            assertThat(getAfter(record).get("PREFERRED_NAME")).isEqualTo("john");
+            assertThat(getAfter(record).schema().fields()).hasSize(8);
+            assertThat(getAfter(record).schema().field(OracleDatabaseSchema.ROW_ARCHIVAL_COLUMN_NAME)).isNull();
+
+            record = records.get(1);
+            assertThat(getAfter(record).get("USER_ID")).isEqualTo(2);
+            assertThat(getAfter(record).get("PREFERRED_NAME")).isEqualTo("jane");
+            assertThat(getAfter(record).schema().fields()).hasSize(8);
+            assertThat(getAfter(record).schema().field(OracleDatabaseSchema.ROW_ARCHIVAL_COLUMN_NAME)).isNull();
+        }
+        finally {
+            TestHelper.dropTable(connection, "dbz1676");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2787")
+    public void shouldHoldSharedTableLockUntilDataSnapshotCompletes() throws Exception {
+        TestHelper.dropTable(connection, "dbz2787");
+        try {
+            final int rowCount = createAndPopulateSnapshotLockTestTable("dbz2787");
+
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                    .with(OracleConnectorConfig.SNAPSHOT_LOCKING_MODE, SnapshotLockingMode.SHARED)
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ2787")
+                    .with(CommonConnectorConfig.MAX_BATCH_SIZE, 2)
+                    .with(CommonConnectorConfig.MAX_QUEUE_SIZE, 4)
+                    .build();
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+
+            waitForSnapshotToBlockOnBackPressure();
+
+            try (OracleConnection otherSession = TestHelper.testConnection()) {
+                // Modifying a column requires an exclusive table lock, which the held ROW SHARE lock denies (ORA-00054).
+                // Note that ALTER TABLE ADD COLUMN is a non-blocking DDL in Oracle 23.3+ and is not prevented by the
+                // ROW SHARE lock; preventing it requires the EXTENDED locking mode, see the test below.
+                assertDdlFailsWithResourceBusy(otherSession, "ALTER TABLE dbz2787 MODIFY (data VARCHAR2(100))");
+
+                // DML is not affected by the held lock
+                otherSession.execute("INSERT INTO dbz2787 VALUES (" + (rowCount + 1) + ", 'written during snapshot')");
+            }
+
+            SourceRecords records = consumeRecordsByTopic(rowCount + 1);
+            assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ2787")).hasSize(rowCount + 1);
+            waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+            // Once the data snapshot has completed the locks are released and the DDL goes through
+            try (OracleConnection otherSession = TestHelper.testConnection()) {
+                Awaitility.await().atMost(60, TimeUnit.SECONDS).ignoreExceptions()
+                        .untilAsserted(() -> otherSession.execute("ALTER TABLE dbz2787 MODIFY (data VARCHAR2(100))"));
+            }
+        }
+        finally {
+            TestHelper.dropTable(connection, "dbz2787");
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#2787")
+    public void shouldHoldExtendedTableLockUntilDataSnapshotCompletes() throws Exception {
+        TestHelper.dropTable(connection, "dbz2787");
+        try {
+            final int rowCount = createAndPopulateSnapshotLockTestTable("dbz2787");
+
+            Configuration config = TestHelper.defaultConfig()
+                    .with(OracleConnectorConfig.SNAPSHOT_MODE, SnapshotMode.INITIAL)
+                    .with(OracleConnectorConfig.SNAPSHOT_LOCKING_MODE, SnapshotLockingMode.EXTENDED)
+                    .with(OracleConnectorConfig.TABLE_INCLUDE_LIST, "DEBEZIUM\\.DBZ2787")
+                    .with(CommonConnectorConfig.MAX_BATCH_SIZE, 2)
+                    .with(CommonConnectorConfig.MAX_QUEUE_SIZE, 4)
+                    .build();
+
+            start(OracleConnector.class, config);
+            assertConnectorIsRunning();
+
+            waitForSnapshotToBlockOnBackPressure();
+
+            final ExecutorService executor = Executors.newSingleThreadExecutor();
+            try (OracleConnection ddlSession = TestHelper.testConnection();
+                    OracleConnection dmlSession = TestHelper.testConnection()) {
+                // The SHARE lock prevents all DDL, including ALTER TABLE ADD COLUMN, which is a non-blocking DDL
+                // in Oracle 23.3+ that only the SHARE lock prevents (ORA-00054)
+                assertDdlFailsWithResourceBusy(ddlSession, "ALTER TABLE dbz2787 ADD (extra NUMBER)");
+                assertDdlFailsWithResourceBusy(ddlSession, "ALTER TABLE dbz2787 MODIFY (data VARCHAR2(100))");
+
+                // Writes require a ROW EXCLUSIVE lock that is incompatible with the SHARE lock, so they wait until the snapshot completes
+                final Future<?> insert = executor.submit(() -> {
+                    dmlSession.execute("INSERT INTO dbz2787 VALUES (" + (rowCount + 1) + ", 'written after snapshot')");
+                    return null;
+                });
+                assertThatThrownBy(() -> insert.get(5, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+                assertThat(consumedLines.remainingCapacity()).isEqualTo(0);
+
+                SourceRecords records = consumeRecordsByTopic(rowCount);
+                assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ2787")).hasSize(rowCount);
+                assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ2787")).allSatisfy(VerifyRecord::isValidRead);
+                waitForStreamingRunning(TestHelper.CONNECTOR_NAME, TestHelper.SERVER_NAME);
+
+                // Once the data snapshot has completed the locks are released and the blocked write is applied and streamed
+                insert.get(60, TimeUnit.SECONDS);
+                records = consumeRecordsByTopic(1);
+                assertThat(records.recordsForTopic("server1.DEBEZIUM.DBZ2787")).hasSize(1);
+                VerifyRecord.isValidInsert(records.recordsForTopic("server1.DEBEZIUM.DBZ2787").get(0), "ID", rowCount + 1);
+
+                Awaitility.await().atMost(60, TimeUnit.SECONDS).ignoreExceptions()
+                        .untilAsserted(() -> ddlSession.execute("ALTER TABLE dbz2787 ADD (extra NUMBER)"));
+            }
+            finally {
+                executor.shutdownNow();
+            }
+        }
+        finally {
+            TestHelper.dropTable(connection, "dbz2787");
+        }
+    }
+
+    private static int createAndPopulateSnapshotLockTestTable(String tableName) throws SQLException {
+        connection.execute("CREATE TABLE " + tableName + " (id NUMERIC(9,0) NOT NULL, data VARCHAR2(50), PRIMARY KEY (id))");
+        TestHelper.streamTable(connection, tableName);
+        // More rows than the test's record buffer plus the connector queue can hold, so that the
+        // snapshot blocks on back pressure while it still holds the table locks
+        final int rowCount = 2000;
+        for (int i = 1; i <= rowCount; i++) {
+            connection.executeWithoutCommitting("INSERT INTO " + tableName + " VALUES (" + i + ", 'row " + i + "')");
+        }
+        connection.commit();
+        return rowCount;
+    }
+
+    private void waitForSnapshotToBlockOnBackPressure() {
+        // Once the record buffer is full the snapshot is in the data phase and cannot complete until
+        // the records are consumed, so the locks taken before the SCN was read are still held
+        Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> consumedLines.remainingCapacity() == 0);
+    }
+
+    private static void assertDdlFailsWithResourceBusy(OracleConnection session, String ddl) {
+        // DDL fails immediately with ORA-00054 when the required exclusive table lock cannot be acquired
+        assertThatThrownBy(() -> session.execute(ddl))
+                .isInstanceOf(SQLException.class)
+                .satisfies(e -> LOGGER.info("DDL '{}' during the snapshot failed as expected: {}", ddl, e.getMessage()))
+                .extracting(e -> ((SQLException) e).getErrorCode())
+                .isEqualTo(54);
+    }
+
+    public static class ErrorCausingCustomConverter implements CustomConverter<SchemaBuilder, RelationalColumn> {
+        @Override
+        public void configure(Properties props) {
+        }
+
+        @Override
+        public void converterFor(RelationalColumn field, ConverterRegistration<SchemaBuilder> registration) {
+            if ("DATA".equals(field.name())) {
+                registration.register(SchemaBuilder.string(), (x) -> {
+                    throw new IllegalStateException("This should fail");
+                });
+            }
         }
     }
 }

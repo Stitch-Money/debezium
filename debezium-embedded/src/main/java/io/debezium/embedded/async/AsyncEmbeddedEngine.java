@@ -10,14 +10,17 @@ import java.lang.reflect.InvocationTargetException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
@@ -30,30 +33,15 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.stream.Collectors;
 
-import org.apache.kafka.common.config.Config;
 import org.apache.kafka.connect.connector.Task;
-import org.apache.kafka.connect.json.JsonConverter;
-import org.apache.kafka.connect.json.JsonConverterConfig;
-import org.apache.kafka.connect.runtime.AbstractHerder;
-import org.apache.kafka.connect.runtime.ConnectorConfig;
-import org.apache.kafka.connect.runtime.WorkerConfig;
-import org.apache.kafka.connect.runtime.rest.entities.ConfigInfos;
 import org.apache.kafka.connect.source.SourceConnector;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.source.SourceTask;
-import org.apache.kafka.connect.storage.Converter;
-import org.apache.kafka.connect.storage.FileOffsetBackingStore;
-import org.apache.kafka.connect.storage.HeaderConverter;
-import org.apache.kafka.connect.storage.KafkaOffsetBackingStore;
-import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
-import org.apache.kafka.connect.storage.OffsetBackingStore;
-import org.apache.kafka.connect.storage.OffsetStorageReader;
-import org.apache.kafka.connect.storage.OffsetStorageReaderImpl;
-import org.apache.kafka.connect.storage.OffsetStorageWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -61,17 +49,18 @@ import io.debezium.DebeziumException;
 import io.debezium.annotation.VisibleForTesting;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
+import io.debezium.config.EmbeddedWorkerConfig;
 import io.debezium.config.Instantiator;
 import io.debezium.embedded.ConverterBuilder;
 import io.debezium.embedded.DebeziumEngineCommon;
 import io.debezium.embedded.EmbeddedEngineChangeEvent;
 import io.debezium.embedded.EmbeddedEngineConfig;
 import io.debezium.embedded.EmbeddedEngineSignaler;
-import io.debezium.embedded.EmbeddedWorkerConfig;
-import io.debezium.embedded.KafkaConnectUtil;
+import io.debezium.embedded.EngineLoggingContext;
 import io.debezium.embedded.Transformations;
 import io.debezium.engine.DebeziumEngine;
 import io.debezium.engine.StopEngineException;
+import io.debezium.engine.converter.HeaderConverter;
 import io.debezium.engine.format.ChangeEventFormat;
 import io.debezium.engine.format.KeyValueChangeEventFormat;
 import io.debezium.engine.format.KeyValueHeaderChangeEventFormat;
@@ -80,8 +69,17 @@ import io.debezium.engine.source.EngineSourceConnector;
 import io.debezium.engine.source.EngineSourceConnectorContext;
 import io.debezium.engine.source.EngineSourceTask;
 import io.debezium.engine.source.EngineSourceTaskContext;
+import io.debezium.engine.source.EngineTaskId;
 import io.debezium.engine.spi.OffsetCommitPolicy;
+import io.debezium.source.kafka.KafkaConnectSourceTaskContextAdapter;
+import io.debezium.spi.storage.OffsetStorageReader;
+import io.debezium.spi.storage.OffsetStorageWriter;
+import io.debezium.spi.storage.OffsetStore;
+import io.debezium.spi.storage.OffsetStoreProvider;
+import io.debezium.storage.kafka.offset.KafkaConnectOffsetUtil;
 import io.debezium.util.DelayStrategy;
+import io.debezium.util.KafkaConnectUtil;
+import io.debezium.util.Threads;
 
 /**
  * Implementation of {@link DebeziumEngine} which allows to run multiple tasks in parallel and also
@@ -99,12 +97,10 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private final io.debezium.util.Clock clock;
     private final ClassLoader classLoader;
     private final Consumer<R> consumer;
-    private final DebeziumEngine.ChangeConsumer<R> handler;
-    private final DebeziumEngine.CompletionCallback completionCallback;
-    private final Optional<DebeziumEngine.ConnectorCallback> connectorCallback;
-    private final Converter offsetKeyConverter;
-    private final Converter offsetValueConverter;
-    private final WorkerConfig workerConfig;
+    private final ChangeConsumer<R> handler;
+    private final CompletionCallback completionCallback;
+    private final Optional<ConnectorCallback> connectorCallback;
+    private final Configuration workerConfig;
     private final OffsetCommitPolicy offsetCommitPolicy;
     private final EngineSourceConnector connector;
     private final Transformations transformations;
@@ -114,12 +110,20 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
 
     private final AtomicReference<State> state = new AtomicReference<>(State.CREATING); // state must be changed only via setEngineState() method
     private final List<EngineSourceTask> tasks = new ArrayList<>();
+    // Synchronized on itself, so that stopping the engine cannot miss a polling task that is just being submitted.
     private final List<Future<Void>> pollingFutures = new ArrayList<>();
+    // Marks the threads which run the polling loop. The engine shutdown can be triggered from within the polling loop itself,
+    // in which case it must not wait for the polling threads to terminate, as it would be waiting for itself.
+    private final ThreadLocal<Boolean> pollingThread = ThreadLocal.withInitial(() -> false);
     private final ExecutorService taskService;
     private final ExecutorService recordService;
+    private final Lock offsetCommitLock = new ReentrantLock();
     // A latch to make sure close() method finishes before we call completion callback, see also DBZ-7496.
     private final CountDownLatch shutDownLatch = new CountDownLatch(1);
+    private final AtomicReference<Throwable> offsetCommitFailure = new AtomicReference<>();
     private Signaler signaler;
+    private final Shutdown<R> shutdown;
+    private final Watcher watcher;
 
     private AsyncEmbeddedEngine(Properties config,
                                 Consumer<R> consumer,
@@ -130,7 +134,8 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                                 ConnectorCallback connectorCallback,
                                 OffsetCommitPolicy offsetCommitPolicy,
                                 HeaderConverter headerConverter,
-                                Function<SourceRecord, R> recordConverter) {
+                                Function<SourceRecord, R> recordConverter,
+                                Shutdown<R> shutdown) {
 
         this.config = Configuration.from(Objects.requireNonNull(config, "A connector configuration must be specified."));
         this.consumer = consumer;
@@ -142,6 +147,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         this.headerConverter = headerConverter;
         this.recordConverter = recordConverter;
         this.sourceConverter = (record) -> ((EmbeddedEngineChangeEvent<?, ?, ?>) record).sourceRecord();
+        this.shutdown = shutdown;
 
         // Ensure either user ChangeConsumer or Consumer is provided and validate supported records ordering is provided when relevant.
         if (this.handler == null & this.consumer == null) {
@@ -153,10 +159,15 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         }
 
         // Create thread pools for executing tasks and record pipelines.
-        taskService = Executors.newFixedThreadPool(this.config.getInteger(ConnectorConfig.TASKS_MAX_CONFIG, () -> 1));
+        taskService = Executors.newFixedThreadPool(this.config.getInteger(CommonConnectorConfig.TASKS_MAX, () -> 1));
         final String processingThreads = this.config.getString(AsyncEmbeddedEngine.RECORD_PROCESSING_THREADS);
         if (processingThreads == null || processingThreads.isBlank()) {
-            recordService = new ThreadPoolExecutor(0, AsyncEngineConfig.AVAILABLE_CORES, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue());
+            // With an unbounded work queue a ThreadPoolExecutor never grows past its core size,
+            // so the core must be the target parallelism; idle threads time out instead.
+            final ThreadPoolExecutor defaultRecordService = new ThreadPoolExecutor(AsyncEngineConfig.AVAILABLE_CORES, AsyncEngineConfig.AVAILABLE_CORES,
+                    60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+            defaultRecordService.allowCoreThreadTimeOut(true);
+            recordService = defaultRecordService;
         }
         else {
             recordService = Executors.newFixedThreadPool(computeRecordThreads(processingThreads));
@@ -168,15 +179,13 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             this.completionCallback.handle(false, "Failed to start connector with invalid configuration (see logs for actual errors)", e);
             throw e;
         }
-        workerConfig = new EmbeddedWorkerConfig(this.config.asMap(AsyncEngineConfig.ALL_FIELDS));
+        workerConfig = (new EmbeddedWorkerConfig(this.config.asMap(AsyncEngineConfig.ALL_FIELDS))).asDebeziumConfig();
 
         // Instantiate remaining required objects.
         try {
             this.offsetCommitPolicy = offsetCommitPolicy == null
                     ? Instantiator.getInstanceWithProperties(this.config.getString(AsyncEngineConfig.OFFSET_COMMIT_POLICY), config, this.classLoader)
                     : offsetCommitPolicy;
-            offsetKeyConverter = Instantiator.getInstance(JsonConverter.class.getName(), this.classLoader);
-            offsetValueConverter = Instantiator.getInstance(JsonConverter.class.getName(), this.classLoader);
             transformations = new Transformations(Configuration.from(config));
 
             final Class<? extends SourceConnector> connectorClass = (Class<SourceConnector>) this.classLoader
@@ -188,11 +197,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             this.completionCallback.handle(false, "Failed to instantiate required class", t);
             throw new DebeziumException(t);
         }
-
-        // Disable schema for default JSON converters used for offset store.
-        Map<String, String> internalConverterConfig = Collections.singletonMap(JsonConverterConfig.SCHEMAS_ENABLE_CONFIG, "false");
-        offsetKeyConverter.configure(internalConverterConfig, true);
-        offsetValueConverter.configure(internalConverterConfig, false);
+        this.watcher = () -> () -> State.POLLING_TASKS.equals(state.get());
     }
 
     List<EngineSourceTask> tasks() {
@@ -207,7 +212,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             setEngineState(State.CREATING, State.INITIALIZING);
             connector.connectConnector().start(initializeConnector());
             LOGGER.debug("Calling connector callback after connector has started.");
-            connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::connectorStarted);
+            connectorCallback.ifPresent(ConnectorCallback::connectorStarted);
 
             LOGGER.debug("Creating source tasks.");
             setEngineState(State.INITIALIZING, State.CREATING_TASKS);
@@ -348,12 +353,21 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             shutDownLatch.await(config.getLong(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS), TimeUnit.MILLISECONDS);
         }
         catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.warn("Interrupted while waiting for shutdown to finish.");
         }
         LOGGER.info("Engine is stopped.");
         setEngineState(State.STOPPING, State.STOPPED);
+        final Throwable commitFailure = offsetCommitFailure.get();
+        // The completion handler reports the cause of an ExecutionException, so the commit failure has to be attached to it.
+        final Throwable reportedError = exitError instanceof ExecutionException && exitError.getCause() != null ? exitError.getCause() : exitError;
+        if (reportedError != null && commitFailure != null && commitFailure != reportedError
+                && !Arrays.asList(reportedError.getSuppressed()).contains(commitFailure)) {
+            // The engine failed before the final commit; keep the commit failure visible as well.
+            reportedError.addSuppressed(commitFailure);
+        }
         LOGGER.debug("Calling completion handler.");
-        callCompletionHandler(exitError);
+        callCompletionHandler(exitError != null ? exitError : commitFailure);
     }
 
     /**
@@ -369,12 +383,12 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         try {
             final String engineName = config.getString(AsyncEngineConfig.ENGINE_NAME);
             final String connectorClassName = config.getString(AsyncEngineConfig.CONNECTOR_CLASS);
-            final Map<String, String> connectorConfig = validateAndGetConnectorConfig(connector.connectConnector(), connectorClassName);
+            final Map<String, String> connectorConfig = KafkaConnectUtil.validateAndGetConnectorConfig(workerConfig, connector.connectConnector(), connectorClassName);
 
             LOGGER.debug("Initializing offset store, offset reader and writer");
-            final OffsetBackingStore offsetStore = createAndStartOffsetStore(connectorConfig);
-            final OffsetStorageReader offsetReader = new OffsetStorageReaderImpl(offsetStore, engineName, offsetKeyConverter, offsetValueConverter);
-            final OffsetStorageWriter offsetWriter = new OffsetStorageWriter(offsetStore, engineName, offsetKeyConverter, offsetValueConverter);
+            final OffsetStore offsetStore = createAndStartOffsetStore(connectorConfig); // TODO pass only Debezium config instead of connectorConfig (Kafka config map)
+            final OffsetStorageReader offsetReader = offsetStore.createReader(engineName);
+            final OffsetStorageWriter offsetWriter = offsetStore.createWriter(engineName);
 
             LOGGER.debug("Initializing Connect connector itself");
             connector.initialize(new EngineSourceConnectorContext(this, offsetStore, offsetReader, offsetWriter));
@@ -395,11 +409,11 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private void createSourceTasks(final EngineSourceConnector connector, final List<EngineSourceTask> tasks)
             throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
         final Class<? extends Task> taskClass = connector.connectConnector().taskClass();
-        final List<Map<String, String>> taskConfigs = connector.connectConnector().taskConfigs(config.getInteger(ConnectorConfig.TASKS_MAX_CONFIG, 1));
+        final List<Map<String, String>> taskConfigs = connector.connectConnector().taskConfigs(config.getInteger(CommonConnectorConfig.TASKS_MAX, 1));
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug("Following task configurations will be used for creating tasks:");
             for (int i = 0; i < taskConfigs.size(); i++) {
-                LOGGER.debug("Config #{}: {}", i, taskConfigs.get(i));
+                LOGGER.debug("Config #{}: {}", i, Configuration.from(taskConfigs.get(i)).withMaskedPasswords());
             }
         }
 
@@ -413,16 +427,23 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         final ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(this.classLoader);
         try {
+            int taskId = 0;
             for (Map<String, String> taskConfig : taskConfigs) {
                 final SourceTask task = (SourceTask) taskClass.getDeclaredConstructor().newInstance();
+                final EngineTaskId connectorTaskId = new EngineTaskId(config.getString(EmbeddedEngineConfig.ENGINE_NAME.name()), ++taskId);
                 final EngineSourceTaskContext taskContext = new EngineSourceTaskContext(
                         taskConfig,
                         connector.context().offsetStorageReader(),
                         connector.context().offsetStorageWriter(),
+                        offsetCommitLock,
                         offsetCommitPolicy,
                         clock,
-                        transformations);
-                task.initialize(taskContext); // Initialize Kafka Connect source task
+                        transformations,
+                        connectorTaskId);
+                // TODO: remove switching to Kafka
+                task.initialize(
+                        new KafkaConnectSourceTaskContextAdapter(taskContext.config(),
+                                taskContext.offsetStorageReader()).getDelegate()); // Initialize Kafka Connect source task
                 tasks.add(new EngineSourceTask(task, taskContext)); // Create new DebeziumSourceTask
             }
         }
@@ -445,7 +466,8 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         final ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
         for (EngineSourceTask task : tasks) {
             taskCompletionService.submit(() -> {
-                try {
+                EngineLoggingContext.clear();
+                try (EngineLoggingContext loggingContext = EngineLoggingContext.forTask(task.context().connectorTaskId())) {
                     Thread.currentThread().setContextClassLoader(this.classLoader);
                     task.connectTask().start(task.context().config());
                 }
@@ -488,7 +510,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             }
             LOGGER.debug("Calling connector callback after task is started.");
             // TODO improve Debezium API and provide more info to the callback like id and config
-            connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::taskStarted);
+            connectorCallback.ifPresent(ConnectorCallback::taskStarted);
         }
 
         // If at least one task failed to start, re-throw exception and abort the start of the connector.
@@ -509,16 +531,18 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     private void runTasksPolling(final List<EngineSourceTask> tasks)
             throws ExecutionException {
         LOGGER.debug("Calling connector callback before starting polling.");
-        connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStarted);
+        connectorCallback.ifPresent(ConnectorCallback::pollingStarted);
 
         LOGGER.debug("Starting tasks polling.");
         final ExecutorCompletionService<Void> taskCompletionService = new ExecutorCompletionService(taskService);
         final String processorClassName = selectRecordProcessor();
         try {
             for (EngineSourceTask task : tasks) {
-                final RecordProcessor processor = createRecordProcessor(processorClassName, task);
+                final RecordProcessor<?> processor = createRecordProcessor(processorClassName, task);
                 processor.initialize(recordService, transformations);
-                pollingFutures.add(taskCompletionService.submit(new PollRecords(task, processor, state)));
+                synchronized (pollingFutures) {
+                    pollingFutures.add(taskCompletionService.submit(new PollRecords(task, processor, state, pollingThread)));
+                }
             }
         }
         catch (RejectedExecutionException e) {
@@ -538,13 +562,16 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             catch (InterruptedException | CancellationException e) {
                 // We may hit here also RejectedExecutionException when the is another batch submitted for processing,
                 // but for now we don't catch it and let pass it to the user in CompletionCallback so the user can react to it.
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 LOGGER.info("Task interrupted while polling.");
             }
             LOGGER.debug("Task #{} out of {} tasks has stopped polling.", i, tasks.size());
         }
 
         LOGGER.debug("Calling connector callback after polling has stopped.");
-        connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::pollingStopped);
+        connectorCallback.ifPresent(ConnectorCallback::pollingStopped);
     }
 
     /**
@@ -590,26 +617,76 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      *
      * @return {@link RecordProcessor} instance which will be used for processing the records.
      */
-    private RecordProcessor createRecordProcessor(String processorClassName, EngineSourceTask task) {
+    private RecordProcessor<?> createRecordProcessor(String processorClassName, EngineSourceTask task) {
+
         if (ParallelSmtBatchProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtBatchProcessor(new SourceRecordCommitter(task), (DebeziumEngine.ChangeConsumer<SourceRecord>) handler);
+            return ParallelSmtBatchProcessor.create(new SourceRecordCommitter(task),
+                    handler,
+                    watcher,
+                    shutdown,
+                    shutdownWorkflow(),
+                    config.asMap());
         }
         if (ParallelSmtAndConvertBatchProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtAndConvertBatchProcessor(new ConvertingRecordCommitter(task), handler, recordConverter);
+            final SourceRecordCommitter sourceCommitter = new SourceRecordCommitter(task);
+            return ParallelSmtAndConvertBatchProcessor.create(new ConvertingRecordCommitter(sourceCommitter),
+                    sourceCommitter,
+                    recordConverter,
+                    handler,
+                    watcher,
+                    shutdown,
+                    shutdownWorkflow(),
+                    config.asMap());
         }
         if (ParallelSmtConsumerProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtConsumerProcessor(new SourceRecordCommitter(task), (Consumer<SourceRecord>) consumer);
+            return ParallelSmtConsumerProcessor.create(new SourceRecordCommitter(task),
+                    consumer,
+                    watcher,
+                    shutdown,
+                    shutdownWorkflow(),
+                    config.asMap());
         }
         if (ParallelSmtAndConvertConsumerProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtAndConvertConsumerProcessor(new SourceRecordCommitter(task), consumer, recordConverter);
+            return ParallelSmtAndConvertConsumerProcessor.create(new SourceRecordCommitter(task),
+                    consumer,
+                    recordConverter,
+                    watcher,
+                    shutdown,
+                    shutdownWorkflow(),
+                    config.asMap());
         }
         if (ParallelSmtAsyncConsumerProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtAsyncConsumerProcessor(new SourceRecordCommitter(task), (Consumer<SourceRecord>) consumer);
+            return ParallelSmtAsyncConsumerProcessor.create(new SourceRecordCommitter(task),
+                    (Consumer<SourceRecord>) consumer,
+                    shutdown,
+                    shutdownWorkflow(),
+                    transformations,
+                    watcher,
+                    config.asMap());
         }
         if (ParallelSmtAndConvertAsyncConsumerProcessor.class.getName().equals(processorClassName)) {
-            return new ParallelSmtAndConvertAsyncConsumerProcessor(new SourceRecordCommitter(task), consumer, recordConverter);
+            return ParallelSmtAndConvertAsyncConsumerProcessor.create(new SourceRecordCommitter(task),
+                    consumer,
+                    recordConverter,
+                    watcher,
+                    shutdown,
+                    shutdownWorkflow(),
+                    transformations,
+                    config.asMap());
         }
+
         throw new IllegalStateException("Unable to create RecordProcessor instance, this should never happen.");
+    }
+
+    private Runnable shutdownWorkflow() {
+        return () -> {
+            try {
+                close();
+            }
+            catch (IOException e) {
+                throw new DebeziumException(e);
+            }
+        };
     }
 
     /**
@@ -625,6 +702,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             recordService.awaitTermination(shutdownTimeout, TimeUnit.MILLISECONDS);
         }
         catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.info("Timed out while waiting for record service shutdown. Shutting it down immediately.");
         }
         finally {
@@ -636,10 +714,38 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      * Stops task polling if they haven't stopped yet. Some tasks may be stuck in the polling, we should interrupt such tasks.
      */
     private void stopPollingIfNeeded() {
-        for (Future<Void> pollingFuture : pollingFutures) {
-            if (!pollingFuture.isDone()) {
-                pollingFuture.cancel(true);
+        synchronized (pollingFutures) {
+            for (Future<Void> pollingFuture : pollingFutures) {
+                if (!pollingFuture.isDone()) {
+                    pollingFuture.cancel(true);
+                }
             }
+        }
+    }
+
+    /**
+     * Waits up to {@code task.management.timeout.ms} for the polling threads to finish, so that the tasks are stopped only after
+     * the in-flight batches are committed and never confirm offsets which aren't stored.
+     * <p>
+     * This wait is needed because the tasks are stopped on a dedicated executor (see {@link #stopSourceTasks(List)}) and therefore
+     * the stop may run in parallel with a polling thread which is still processing a batch. {@code markProcessed()} advances the
+     * in-memory offsets of the {@link SourceTask}, while only {@code commitOffsets()} stores them into the {@link OffsetStore}.
+     * If the polling thread advanced the offsets after the final commit, {@code SourceTask.stop()} would confirm to the database
+     * positions which were never stored (e.g. PostgreSQL would release the WAL for them) and the records in between would be lost
+     * after the engine is restarted.
+     */
+    private void awaitPollingTermination() {
+        if (pollingThread.get()) {
+            return;
+        }
+        taskService.shutdown();
+        try {
+            if (!taskService.awaitTermination(config.getLong(AsyncEngineConfig.TASK_MANAGEMENT_TIMEOUT_MS), TimeUnit.MILLISECONDS)) {
+                LOGGER.warn("Polling of the tasks hasn't finished within the task management timeout, stopping the tasks anyway.");
+            }
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -650,16 +756,49 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
      * @param tasks {@link List<EngineSourceTask>} of source tasks which should be stopped.
      */
     private void stopSourceTasks(final List<EngineSourceTask> tasks) {
+        // Clear interrupt flag so the graceful stop of the tasks is always attempted.
+        Thread.interrupted();
+        awaitPollingTermination();
+        // The stop of the tasks has to run on a dedicated executor. When it's submitted to taskService, it's never scheduled in case
+        // the polling threads are starved, see dbz#2442.
+        final ExecutorService stopTaskService = Threads.newFixedThreadPool(AsyncEmbeddedEngine.class,
+                config.getString(EmbeddedEngineConfig.ENGINE_NAME), "task-stop", Math.max(tasks.size(), 1));
+        final Set<EngineTaskId> tasksNotStopped = ConcurrentHashMap.newKeySet();
+        tasks.forEach(task -> tasksNotStopped.add(task.context().connectorTaskId()));
         try {
             LOGGER.debug("Stopping source connector tasks.");
-            final ExecutorCompletionService<Void> taskCompletionService = new ExecutorCompletionService(taskService);
+            final ExecutorCompletionService<Void> taskCompletionService = new ExecutorCompletionService(stopTaskService);
+            final ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
             for (EngineSourceTask task : tasks) {
                 final long commitTimeout = Configuration.from(task.context().config()).getLong(EmbeddedEngineConfig.OFFSET_COMMIT_TIMEOUT_MS);
                 taskCompletionService.submit(() -> {
-                    LOGGER.debug("Committing task's offset.");
-                    commitOffsets(task.context().offsetStorageWriter(), task.context().clock(), commitTimeout, task.connectTask());
-                    LOGGER.debug("Stopping Connect task.");
-                    task.connectTask().stop();
+                    EngineLoggingContext.clear();
+                    try (EngineLoggingContext loggingContext = EngineLoggingContext.forTask(task.context().connectorTaskId())) {
+                        Thread.currentThread().setContextClassLoader(this.classLoader);
+                        try {
+                            LOGGER.debug("Committing task's offset.");
+                            commitOffsets(task.context().offsetStorageWriter(), task.context().offsetCommitLock(), task.context().clock(), commitTimeout,
+                                    task.connectTask(), true);
+                        }
+                        catch (InterruptedException e) {
+                            // Keep the interrupt status for the rest of the stop; the failure is still recorded below.
+                            Thread.currentThread().interrupt();
+                            recordFinalOffsetCommitFailure(e);
+                        }
+                        catch (Exception e) {
+                            // Any failure here (including the checked ones and runtime exceptions escaping the writer) would otherwise only reach
+                            // the poll loop as an ExecutionException. The records were handed to the consumer, but their offsets are not stored.
+                            recordFinalOffsetCommitFailure(e);
+                        }
+                        finally {
+                            LOGGER.debug("Stopping Connect task.");
+                            task.connectTask().stop();
+                            tasksNotStopped.remove(task.context().connectorTaskId());
+                        }
+                    }
+                    finally {
+                        Thread.currentThread().setContextClassLoader(originalTccl);
+                    }
                     return null;
                 });
             }
@@ -680,7 +819,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 LOGGER.info("Stopped task #{} out of {} tasks (it took {} ms to stop the task).", i + 1, nTasks, (System.nanoTime() - startTime) / 1_000_000);
                 LOGGER.debug("Calling connector callback after task is stopped.");
                 // TODO improve Debezium API and provide more info to the callback like id and config
-                connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::taskStopped);
+                connectorCallback.ifPresent(ConnectorCallback::taskStopped);
             }
 
             // Some threads can still run start or poll tasks.
@@ -688,19 +827,37 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             taskService.shutdown();
         }
         catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.warn("Stopping of the tasks was interrupted, shutting down immediately.");
         }
         catch (Exception e) {
             LOGGER.warn("Failure during stopping tasks, stopping them immediately. Failed with ", e);
         }
         finally {
-            // Make sure task service is shut down and no other tasks can be run.
+            // Make sure both executors are shut down and no other tasks can be run.
             taskService.shutdownNow();
+            stopTaskService.shutdownNow();
+            if (!tasksNotStopped.isEmpty()) {
+                LOGGER.warn("Stopping of task(s) {} timed out or failed, the task(s) may still be running.", tasksNotStopped);
+            }
         }
     }
 
     /**
-     * Stops {@link OffsetBackingStore} used by engine if there is any.
+     * Records the failure of the final offset commit done by {@link #stopSourceTasks(List)}, so the completion of the engine reports it.
+     * The first failure is kept.
+     *
+     * @param e {@link Exception} which made the final offset commit fail.
+     */
+    private void recordFinalOffsetCommitFailure(Exception e) {
+        LOGGER.error("Failed to commit the offsets while stopping the task", e);
+        final DebeziumException failure = e instanceof DebeziumException ? (DebeziumException) e
+                : new DebeziumException("Failed to commit the offsets while stopping the task", e);
+        offsetCommitFailure.compareAndSet(null, failure);
+    }
+
+    /**
+     * Stops {@link OffsetStore} used by engine if there is any.
      * If engine fails during initialization phase before connector context is created, the reference may be {@code null} and in such this method does nothing.
      *
      * @param connectorContext {@link DebeziumSourceConnectorContext} used by the connector or {@code null} if the context hasn't been initialized yet.
@@ -736,11 +893,11 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         LOGGER.debug("Stopping the connector.");
         connector.connectConnector().stop();
         LOGGER.debug("Calling connector callback after connector stop");
-        connectorCallback.ifPresent(DebeziumEngine.ConnectorCallback::connectorStopped);
+        connectorCallback.ifPresent(ConnectorCallback::connectorStopped);
     }
 
     /**
-     * Calls provided implementation of {@link DebeziumEngine.CompletionCallback}.
+     * Calls provided implementation of {@link CompletionCallback}.
      *
      * @param error Error with which the engine has failed, {@code null} if the engine has finished successfully.
      */
@@ -784,108 +941,138 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     }
 
     /**
-     * Validates provided configuration of the Kafka Connect connector and returns its configuration if it's a valid config.
-     *
-     * @param connector Kafka Connect {@link SourceConnector}.
-     * @param connectorClassName Class name of Kafka Connect {@link SourceConnector}.
-     * @return {@link Map<String, String>} with connector configuration.
-     */
-    private Map<String, String> validateAndGetConnectorConfig(final SourceConnector connector, final String connectorClassName) {
-        LOGGER.debug("Validating provided connector configuration.");
-        final Map<String, String> connectorConfig = workerConfig.originalsStrings();
-        final Config validatedConnectorConfig = connector.validate(connectorConfig);
-        final ConfigInfos configInfos = AbstractHerder.generateResult(connectorClassName, Collections.emptyMap(), validatedConnectorConfig.configValues(),
-                connector.config().groups());
-        if (configInfos.errorCount() > 0) {
-            final String errors = configInfos.values().stream()
-                    .flatMap(v -> v.configValue().errors().stream())
-                    .collect(Collectors.joining(" "));
-            throw new DebeziumException("Connector configuration is not valid. " + errors);
-        }
-        LOGGER.debug("Connector configuration is valid.");
-        return connectorConfig;
-    }
-
-    /**
      * Determines which offset backing store should be used, instantiate it and starts the offset store.
+     * <p>
+     * {@link OffsetStoreProvider} is loaded via ServiceLoader (SPI), either based on its name or fully qualified class name.
+     * If it's not found, it falls back to loading Kafka-based store via direct instantiation.
      *
      * @param connectorConfig {@link Map<String, String>} with the connector configuration.
-     * @return {@link OffsetBackingStore} instance used by the engine.
+     * @return {@link OffsetStore} instance used by the engine.
      */
-    private OffsetBackingStore createAndStartOffsetStore(final Map<String, String> connectorConfig) throws Exception {
-        final String offsetStoreClassName = config.getString(AsyncEngineConfig.OFFSET_STORAGE);
+    private OffsetStore createAndStartOffsetStore(final Map<String, String> connectorConfig) throws Exception {
+        final String offsetStoreName = config.getString(AsyncEngineConfig.OFFSET_STORAGE);
+        LOGGER.debug("Creating instance of offset store for '{}'", offsetStoreName);
 
-        LOGGER.debug("Creating instance of offset store for {}.", offsetStoreClassName);
-        final OffsetBackingStore offsetStore;
-        // Kafka 3.5 no longer provides offset stores with non-parametric constructors
-        if (offsetStoreClassName.equals(MemoryOffsetBackingStore.class.getName())) {
-            offsetStore = KafkaConnectUtil.memoryOffsetBackingStore();
+        ServiceLoader<OffsetStoreProvider> providers = ServiceLoader.load(OffsetStoreProvider.class, classLoader);
+
+        // Match by provider name first.
+        Optional<OffsetStoreProvider> matchedProvider = providers.stream().map(ServiceLoader.Provider::get)
+                .filter(p -> offsetStoreName.equals(p.getName())).findFirst();
+
+        if (matchedProvider.isEmpty()) {
+            // Match classname as a fallback.
+            matchedProvider = providers.stream().map(ServiceLoader.Provider::get)
+                    .filter(p -> p.getOffsetStoreClassName().isPresent())
+                    .filter(p -> offsetStoreName.equals(p.getOffsetStoreClassName().get())).findFirst();
         }
-        else if (offsetStoreClassName.equals(FileOffsetBackingStore.class.getName())) {
-            offsetStore = KafkaConnectUtil.fileOffsetBackingStore();
-        }
-        else if (offsetStoreClassName.equals(KafkaOffsetBackingStore.class.getName())) {
-            offsetStore = KafkaConnectUtil.kafkaOffsetBackingStore(connectorConfig);
+
+        final OffsetStore offsetStore;
+        if (matchedProvider.isPresent()) {
+            LOGGER.info("Found offset store provider '{}' for '{}'", matchedProvider.get().getName(), offsetStoreName);
+            offsetStore = matchedProvider.get().create(Configuration.from(connectorConfig));
         }
         else {
-            final Class<? extends OffsetBackingStore> offsetStoreClass = (Class<OffsetBackingStore>) classLoader.loadClass(offsetStoreClassName);
-            offsetStore = offsetStoreClass.getDeclaredConstructor().newInstance();
+            // As the last resort, try legacy instantiation of Kafka OffsetBackingStore.
+            LOGGER.debug("No ServiceLoader provider found for '{}', attempting direct instantiation of a Kafka OffsetBackingStore (legacy mode)", offsetStoreName);
+            offsetStore = KafkaConnectOffsetUtil.createKafkaOffsetStoreWithAdapter(classLoader, offsetStoreName, connectorConfig);
         }
 
+        // Configure and start the offset store
         try {
-            LOGGER.debug("Starting offset store.");
+            LOGGER.debug("Configuring and starting offset store");
             offsetStore.configure(workerConfig);
             offsetStore.start();
         }
         catch (Throwable t) {
-            LOGGER.debug("Failed to start offset store, stopping it now.");
-            offsetStore.stop();
+            LOGGER.debug("Failed to start offset store, stopping it now");
+            try {
+                offsetStore.stop();
+            }
+            catch (Exception stopException) {
+                t.addSuppressed(stopException);
+            }
             throw t;
         }
 
-        LOGGER.debug("Offset store {} successfully started.", offsetStoreClassName);
+        LOGGER.info("Offset store '{}' successfully started", offsetStoreName);
         return offsetStore;
     }
 
     /**
-     * Commits the offset to {@link OffsetBackingStore} via {@link OffsetStorageWriter}.
+     * Commits the offset to {@link OffsetStore} via {@link OffsetStorageWriter}.
      *
-     * @param offsetWriter {@link OffsetStorageWriter} which performs the flushing the offset into {@link OffsetBackingStore}.
+     * @param offsetWriter {@link OffsetStorageWriter} which performs the flushing the offset into {@link OffsetStore}.
+     * @param offsetCommitLock {@link Lock} which serializes the offset commits on the {@code offsetWriter}.
      * @param commitTimeout amount of time to wait for offset flush to finish before it's aborted.
      * @param task {@link SourceTask} which performs the offset commit.
+     * @param failOnError {@code true} to throw a {@link DebeziumException} when the flush fails, {@code false} to log the failure and
+     *            return {@code false}. A flush with nothing to commit is not a failure and returns {@code false} in both cases.
      * @return {@code true} if the offset was successfully committed, {@code false} otherwise.
+     * @throws DebeziumException if {@code failOnError} is {@code true} and the offsets could not be committed.
      */
-    private static boolean commitOffsets(final OffsetStorageWriter offsetWriter, final io.debezium.util.Clock clock, final long commitTimeout, final SourceTask task)
+    private static boolean commitOffsets(final OffsetStorageWriter offsetWriter, final Lock offsetCommitLock, final io.debezium.util.Clock clock,
+                                         final long commitTimeout, final SourceTask task, final boolean failOnError)
             throws InterruptedException, TimeoutException {
-        final long timeout = clock.currentTimeInMillis() + commitTimeout;
-        if (!offsetWriter.beginFlush(commitTimeout, TimeUnit.MILLISECONDS)) {
-            LOGGER.trace("No offset to be committed.");
+        if (!offsetCommitLock.tryLock(commitTimeout, TimeUnit.MILLISECONDS)) {
+            if (failOnError) {
+                throw new DebeziumException("Flush of the offsets skipped, concurrent flush didn't finish within " + commitTimeout + " ms.");
+            }
+            LOGGER.warn("Flush of the offsets skipped, concurrent flush didn't finish within {} ms.", commitTimeout);
             return false;
         }
-
         try {
-            final Future<Void> flush = offsetWriter.doFlush((Throwable error, Void result) -> {
-            });
-            if (flush == null) {
-                LOGGER.warn("Flushing process probably failed, please check previous log for more details.");
-                offsetWriter.cancelFlush();
+            final long timeout = clock.currentTimeInMillis() + commitTimeout;
+            if (!offsetWriter.beginFlush(commitTimeout, TimeUnit.MILLISECONDS)) {
+                LOGGER.trace("No offset to be committed.");
                 return false;
             }
 
-            flush.get(Math.max(timeout - clock.currentTimeInMillis(), 0), TimeUnit.MILLISECONDS);
-            task.commit();
+            // A flush that could not start is handled after the try, so the catch below only sees the failures of the started flush.
+            Future<Void> flush = null;
+            try {
+                flush = offsetWriter.doFlush((Throwable error, Void result) -> {
+                });
+                if (flush != null) {
+                    flush.get(Math.max(timeout - clock.currentTimeInMillis(), 0), TimeUnit.MILLISECONDS);
+                }
+            }
+            catch (InterruptedException e) {
+                LOGGER.debug("Flush of the offsets interrupted, canceling the flush.");
+                offsetWriter.cancelFlush();
+                throw e;
+            }
+            catch (Exception e) {
+                offsetWriter.cancelFlush();
+                if (failOnError) {
+                    // Keep the exception if it's already a DebeziumException rather than wrapping it again.
+                    throw e instanceof DebeziumException ? (DebeziumException) e
+                            : new DebeziumException("Flush of the offsets failed, the offsets were not committed.", e);
+                }
+                LOGGER.warn("Flush of the offsets failed, canceling the flush.", e);
+                return false;
+            }
+
+            if (flush == null) {
+                offsetWriter.cancelFlush();
+                if (failOnError) {
+                    throw new DebeziumException("Flushing process probably failed, the offsets were not committed.");
+                }
+                LOGGER.warn("Flushing process probably failed, please check previous log for more details.");
+                return false;
+            }
+
+            // The offsets are stored at this point, so a failure of the task commit is not a failure of the offset flush.
+            try {
+                task.commit();
+            }
+            catch (RuntimeException e) {
+                LOGGER.warn("The offsets were stored, but the task failed to commit them.", e);
+            }
+            return true;
         }
-        catch (InterruptedException e) {
-            LOGGER.debug("Flush of the offsets interrupted, canceling the flush.");
-            offsetWriter.cancelFlush();
-            throw e;
+        finally {
+            offsetCommitLock.unlock();
         }
-        catch (Exception e) {
-            LOGGER.warn("Flush of the offsets failed, canceling the flush.", e);
-            offsetWriter.cancelFlush();
-            return false;
-        }
-        return true;
     }
 
     @Override
@@ -902,21 +1089,22 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     }
 
     /**
-     * Implementation of {@link DebeziumEngine.Builder} which creates {@link AsyncEmbeddedEngine}.
+     * Implementation of {@link Builder} which creates {@link AsyncEmbeddedEngine}.
      */
-    public static final class AsyncEngineBuilder<R> implements DebeziumEngine.Builder<R> {
+    public static final class AsyncEngineBuilder<R> implements Builder<R> {
 
         private Properties config;
         private Consumer<R> consumer;
-        private DebeziumEngine.ChangeConsumer<?> handler;
+        private ChangeConsumer<?> handler;
         private ClassLoader classLoader;
         private io.debezium.util.Clock clock;
-        private DebeziumEngine.CompletionCallback completionCallback;
-        private DebeziumEngine.ConnectorCallback connectorCallback;
+        private CompletionCallback completionCallback;
+        private ConnectorCallback connectorCallback;
         private OffsetCommitPolicy offsetCommitPolicy = null;
         private HeaderConverter headerConverter;
         private Function<SourceRecord, R> recordConverter;
         private ConverterBuilder converterBuilder;
+        private Shutdown<R> shutdown;
 
         AsyncEngineBuilder() {
             this((KeyValueHeaderChangeEventFormat<?, ?, ?>) null);
@@ -960,6 +1148,13 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 LOGGER.info("Consumer doesn't support tombstone events, setting '{}' to false.", CommonConnectorConfig.TOMBSTONES_ON_DELETE.name());
                 config.put(CommonConnectorConfig.TOMBSTONES_ON_DELETE.name(), "false");
             }
+            return this;
+        }
+
+        @Override
+        public Builder<R> shutdown(Shutdown<R> shutdown) {
+            this.shutdown = shutdown;
+
             return this;
         }
 
@@ -1008,22 +1203,31 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 headerConverter = converterBuilder.headerConverter();
                 recordConverter = converterBuilder.toFormat(headerConverter);
             }
-            return new AsyncEmbeddedEngine(config, consumer, handler, classLoader, clock, completionCallback, connectorCallback, offsetCommitPolicy, headerConverter,
-                    recordConverter);
+            return new AsyncEmbeddedEngine(config,
+                    consumer,
+                    handler,
+                    classLoader,
+                    clock,
+                    completionCallback,
+                    connectorCallback,
+                    offsetCommitPolicy,
+                    headerConverter,
+                    recordConverter,
+                    shutdown);
         }
     }
 
     /**
-     * Build the default {@link DebeziumEngine.ChangeConsumer} from provided custom {@link Consumer}.
+     * Build the default {@link ChangeConsumer} from provided custom {@link Consumer}.
      *
      * @param consumer {@link Consumer} provided by the user.
-     * @return {@link DebeziumEngine.ChangeConsumer} which use user-provided {@link Consumer} for processing the Debezium records.
+     * @return {@link ChangeConsumer} which use user-provided {@link Consumer} for processing the Debezium records.
      */
     private static ChangeConsumer<SourceRecord> buildDefaultChangeConsumer(Consumer<SourceRecord> consumer) {
-        return new DebeziumEngine.ChangeConsumer<>() {
+        return new ChangeConsumer<>() {
 
             /**
-             * The default implementation of {@link DebeziumEngine.ChangeConsumer}.
+             * The default implementation of {@link ChangeConsumer}.
              * On every record, it calls the consumer, and then only marks the record
              * as processed when accept returns. Additionally, it handles StopEngineException
              * and ensures that we always try and mark a batch as finished, even with exceptions.
@@ -1034,7 +1238,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
              * @throws Exception
              */
             @Override
-            public void handleBatch(final List<SourceRecord> records, final DebeziumEngine.RecordCommitter<SourceRecord> committer) throws InterruptedException {
+            public void handleBatch(final List<SourceRecord> records, final RecordCommitter<SourceRecord> committer) throws InterruptedException {
                 for (SourceRecord record : records) {
                     try {
                         consumer.accept(record);
@@ -1052,17 +1256,17 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     }
 
     /**
-     * Build the {@link DebeziumEngine.ChangeConsumer} from provided custom {@link Consumer} which convert records to requested format before passing them
+     * Build the {@link ChangeConsumer} from provided custom {@link Consumer} which convert records to requested format before passing them
      * to the custom {@link Consumer}.
      *
      * @param consumer {@link Consumer} provided by the user.
-     * @return {@link DebeziumEngine.ChangeConsumer} which use user-provided {@link Consumer} for processing the Debezium records.
+     * @return {@link ChangeConsumer} which use user-provided {@link Consumer} for processing the Debezium records.
      */
     private static ChangeConsumer buildConvertingChangeConsumer(Consumer consumer, Function<SourceRecord, ?> recordConverter) {
-        return new DebeziumEngine.ChangeConsumer<SourceRecord>() {
+        return new ChangeConsumer<SourceRecord>() {
 
             @Override
-            public void handleBatch(final List<SourceRecord> records, final DebeziumEngine.RecordCommitter<SourceRecord> committer) throws InterruptedException {
+            public void handleBatch(final List<SourceRecord> records, final RecordCommitter<SourceRecord> committer) throws InterruptedException {
                 for (SourceRecord record : records) {
                     try {
                         consumer.accept(recordConverter.apply(record));
@@ -1207,7 +1411,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     /**
      * Default completion callback which just logs the error. If connector finishes successfully it does nothing.
      */
-    private static class DefaultCompletionCallback implements DebeziumEngine.CompletionCallback {
+    private static class DefaultCompletionCallback implements CompletionCallback {
         @Override
         public void handle(final boolean success, final String message, final Throwable error) {
             if (!success) {
@@ -1219,7 +1423,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     /**
      * {@link Callable} which in the loop polls the connector for the records.
      * If there are any records, they are passed to the provided processor.
-     * The {@link Callable} is {@link RetryingCallable} - if the {@link org.apache.kafka.connect.errors.RetriableException}
+     * The {@link Callable} is {@link RetryingCallable} - if the {@link RetriableException}
      * is thrown, the {@link Callable} is executed again according to configured {@link DelayStrategy} and number of retries.
      *
      * The polling runs in an infinite polling loop until close() is called or exception is thrown.
@@ -1230,19 +1434,41 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         final EngineSourceTask task;
         final RecordProcessor processor;
         final AtomicReference<State> engineState;
+        final ThreadLocal<Boolean> pollingThread;
+        private final SourceRecordCommitter committer;
 
-        PollRecords(final EngineSourceTask task, final RecordProcessor processor, final AtomicReference<State> engineState) {
+        PollRecords(final EngineSourceTask task, final RecordProcessor processor, final AtomicReference<State> engineState,
+                    final ThreadLocal<Boolean> pollingThread) {
             super(Configuration.from(task.context().config()).getInteger(EmbeddedEngineConfig.ERRORS_MAX_RETRIES));
             this.task = task;
             this.processor = processor;
             this.engineState = engineState;
+            this.pollingThread = pollingThread;
+            this.committer = new SourceRecordCommitter(task);
         }
 
         @Override
         public Void doCall() throws Exception {
+            // Mark the thread, so that the engine shutdown triggered from within the record processing (e.g. by a Shutdown
+            // strategy, which calls close() synchronously on this thread) doesn't wait for the polling threads to terminate
+            // and thus doesn't wait for itself.
+            pollingThread.set(true);
+            try {
+                return pollRecords();
+            }
+            finally {
+                pollingThread.remove();
+            }
+        }
+
+        private Void pollRecords() throws Exception {
             while (engineState.get() == State.POLLING_TASKS) {
                 LOGGER.trace("Thread {} running task {} starts polling for records.", Thread.currentThread().getName(), task.connectTask());
-                final List<SourceRecord> changeRecords = task.connectTask().poll(); // blocks until there are values ...
+                EngineLoggingContext.clear();
+                final List<SourceRecord> changeRecords;
+                try (EngineLoggingContext loggingContext = EngineLoggingContext.forTask(task.context().connectorTaskId())) {
+                    changeRecords = task.connectTask().poll(); // blocks until there are values ...
+                }
                 LOGGER.trace("Thread {} polled {} records.", Thread.currentThread().getName(), changeRecords == null ? "no" : changeRecords.size());
                 if (changeRecords != null && !changeRecords.isEmpty()) {
                     try {
@@ -1255,6 +1481,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
                 }
                 else {
                     LOGGER.trace("No records.");
+                    committer.markBatchFinished();
                 }
             }
             return null;
@@ -1269,13 +1496,14 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
     }
 
     /**
-     * The default implementation of {@link DebeziumEngine.RecordCommitter}.
+     * The default implementation of {@link RecordCommitter}.
      * The implementation is not thread safe and the caller has to ensure it's used in thread safe manner.
      */
-    private static class SourceRecordCommitter implements DebeziumEngine.RecordCommitter<SourceRecord> {
+    private static class SourceRecordCommitter implements RecordCommitter<SourceRecord> {
 
         final SourceTask task;
         final OffsetStorageWriter offsetWriter;
+        final Lock offsetCommitLock;
         final OffsetCommitPolicy offsetCommitPolicy;
         final io.debezium.util.Clock clock;
         final long commitTimeout;
@@ -1286,6 +1514,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         SourceRecordCommitter(final EngineSourceTask task) {
             this.task = task.connectTask();
             this.offsetWriter = task.context().offsetStorageWriter();
+            this.offsetCommitLock = task.context().offsetCommitLock();
             this.offsetCommitPolicy = task.context().offsetCommitPolicy();
             this.clock = task.context().clock();
             this.commitTimeout = Configuration.from(task.context().config()).getLong(EmbeddedEngineConfig.OFFSET_COMMIT_TIMEOUT_MS);
@@ -1303,7 +1532,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
             final Duration durationSinceLastCommit = Duration.ofMillis(clock.currentTimeInMillis() - timeOfLastCommitMillis);
             if (offsetCommitPolicy.performCommit(recordsSinceLastCommit, durationSinceLastCommit)) {
                 try {
-                    if (commitOffsets(offsetWriter, clock, commitTimeout, task)) {
+                    if (commitOffsets(offsetWriter, offsetCommitLock, clock, commitTimeout, task, false)) {
                         recordsSinceLastCommit = 0;
                         timeOfLastCommitMillis = clock.currentTimeInMillis();
                     }
@@ -1315,7 +1544,7 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         }
 
         @Override
-        public void markProcessed(SourceRecord record, DebeziumEngine.Offsets sourceOffsets) throws InterruptedException {
+        public void markProcessed(SourceRecord record, Offsets sourceOffsets) throws InterruptedException {
             DebeziumEngineCommon.SourceRecordOffsets offsets = (DebeziumEngineCommon.SourceRecordOffsets) sourceOffsets;
             SourceRecord recordWithUpdatedOffsets = new SourceRecord(record.sourcePartition(), offsets.getOffsets(), record.topic(),
                     record.kafkaPartition(), record.keySchema(), record.key(), record.valueSchema(), record.value(),
@@ -1324,21 +1553,21 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         }
 
         @Override
-        public DebeziumEngine.Offsets buildOffsets() {
+        public Offsets buildOffsets() {
             return new DebeziumEngineCommon.SourceRecordOffsets();
         }
     }
 
     /**
-     * Implementation of {@link DebeziumEngine.RecordCommitter} which convert records to {@link SourceRecord}s and pass them to {@link SourceRecordCommitter}.
+     * Implementation of {@link RecordCommitter} which convert records to {@link SourceRecord}s and pass them to {@link SourceRecordCommitter}.
      * The implementation is not thread safe and the caller has to ensure it's used in thread safe manner.
      */
-    private class ConvertingRecordCommitter implements DebeziumEngine.RecordCommitter<R> {
+    private class ConvertingRecordCommitter implements RecordCommitter<R> {
 
         private final SourceRecordCommitter delegate;
 
-        ConvertingRecordCommitter(final EngineSourceTask task) {
-            this.delegate = new SourceRecordCommitter(task);
+        ConvertingRecordCommitter(final SourceRecordCommitter delegate) {
+            this.delegate = delegate;
         }
 
         @Override
@@ -1352,12 +1581,12 @@ public final class AsyncEmbeddedEngine<R> implements DebeziumEngine<R>, AsyncEng
         }
 
         @Override
-        public void markProcessed(R record, DebeziumEngine.Offsets sourceOffsets) throws InterruptedException {
+        public void markProcessed(R record, Offsets sourceOffsets) throws InterruptedException {
             delegate.markProcessed(sourceConverter.apply(record), sourceOffsets);
         }
 
         @Override
-        public DebeziumEngine.Offsets buildOffsets() {
+        public Offsets buildOffsets() {
             return delegate.buildOffsets();
         }
     }
